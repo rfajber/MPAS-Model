@@ -37,6 +37,11 @@ THOMPSON_TABLES = ['MP_THOMPSON_QRacrQG_DATA.DBL',
                    'MP_THOMPSON_QRacrQS_DATA.DBL',
                    'MP_THOMPSON_freezeH2O_DATA.DBL',
                    'MP_THOMPSON_QIautQS_DATA.DBL']
+LAND_OUTPUT = ['sfc_albedo', 'z0', 'lai', 'grdflx', 'canwat', 'smstot',
+               'sfcrunoff', 'udrunoff', 'noahres']
+LAND_USE = 'MODIFIED_IGBP_MODIS_NOAH'
+EXCLUDED_VEGETATION = {13: 'urban', 15: 'ice', 17: 'water'}
+EXCLUDED_SOIL = {14: 'water', 16: 'ice'}
 EXTRA_OUTPUT = ['nudging_dtheta', 'nudging_dqv', 'ls_dtheta', 'ls_dqv',
                 'rthdynten', 'rqvdynten']
 
@@ -296,6 +301,154 @@ def write_sounding(path, sst, u, v, ztop):
                     f'{u:10.4f} {v:10.4f}\n')
 
 
+def read_table(path, section, key, columns):
+    """Read one row of a parameter table of the Noah land surface scheme.
+
+    Parameters
+    ----------
+    path : str
+        VEGPARM.TBL or SOILPARM.TBL.
+    section : str
+        Line that starts the part of the file to read.
+    key : int
+        Category to look up.
+    columns : dict
+        For each quantity wanted, the position of its column. The category
+        itself is column 0.
+
+    Returns
+    -------
+    dict of float
+        The quantities by name.
+    """
+    with open(path) as f:
+        lines = f.read().splitlines()
+    start = [line.strip() for line in lines].index(section)
+    count = int(lines[start + 1].replace(',', ' ').split()[0])
+    for line in lines[start + 2:start + 3 + count]:
+        # Some rows of the tables lack a comma between columns
+        row = line.split("'")[0].replace(',', ' ').split()
+        if row and row[0] == str(key):
+            return {name: float(row[i]) for name, i in columns.items()}
+    raise ValueError(f'category {key} not found under {section} in {path}')
+
+
+def land_options(args, tables):
+    """Work out the namelist options that describe a land surface.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed command line.
+    tables : str
+        Directory that holds VEGPARM.TBL and SOILPARM.TBL.
+
+    Returns
+    -------
+    dict of str
+        Options for the single_column record of namelist.init_atmosphere.
+    """
+    veg = read_table(os.path.join(tables, 'VEGPARM.TBL'), LAND_USE,
+                     args.vegetation,
+                     {'green': 1, 'snow_albedo': 7, 'albedo': 12})
+    soil = read_table(os.path.join(tables, 'SOILPARM.TBL'), 'STAS', args.soil,
+                      {'saturation': 4, 'field_capacity': 5, 'wilting': 9})
+    skin = args.sst if args.skin_temperature is None else args.skin_temperature
+    temps = args.soil_temperature or [skin]
+    deep = args.deep_soil_temperature
+    wetness = args.soil_wetness or [0.5]
+    span = soil['field_capacity'] - soil['wilting']
+    moisture = [soil['wilting'] + w * span for w in wetness]
+    if max(moisture) > soil['saturation']:
+        largest = (soil['saturation'] - soil['wilting']) / span
+        fail(f'--soil-wetness {max(wetness)} is more water than soil category '
+             f'{args.soil} can hold; it is saturated at {largest:.2f}')
+    green = args.green_fraction
+    albedo = args.albedo
+
+    def four(values):
+        """Format values for the four soil layers.
+
+        Parameters
+        ----------
+        values : list of float
+            One value for all layers, or one for each.
+
+        Returns
+        -------
+        str
+            A Fortran string with four numbers.
+        """
+        values = values * 4 if len(values) == 1 else values
+        return "'" + ' '.join(f'{v:.6g}' for v in values) + "'"
+
+    return {
+        'config_scm_land': '.true.',
+        'config_scm_vegetation': str(args.vegetation),
+        'config_scm_soil': str(args.soil),
+        'config_scm_green_fraction':
+            str(100.0 * veg['green'] if green is None else green),
+        'config_scm_albedo': str(veg['albedo'] if albedo is None else albedo),
+        'config_scm_snow_albedo': str(veg['snow_albedo'] / 100.0),
+        'config_scm_skin_temperature': str(skin),
+        'config_scm_deep_soil_temperature':
+            str(temps[-1] if deep is None else deep),
+        'config_scm_soil_temperature': four(temps),
+        'config_scm_soil_moisture': four(moisture)}
+
+
+def check_surface_args(p, args):
+    """Stop if the options for the surface are not consistent.
+
+    Fills in the defaults of the options for land that do not depend on the
+    parameter tables.
+
+    Parameters
+    ----------
+    p : argparse.ArgumentParser
+        Parser with which to report errors.
+    args : argparse.Namespace
+        The parsed command line, which is modified.
+    """
+    land_only = ['lsm', 'vegetation', 'soil', 'green_fraction', 'albedo',
+                 'skin_temperature', 'soil_temperature',
+                 'deep_soil_temperature', 'soil_wetness']
+    if args.surface == 'ocean':
+        for name in land_only:
+            if getattr(args, name) is not None:
+                flag = '--' + name.replace('_', '-')
+                p.error(f'{flag} requires --surface land')
+        return
+    if args.slab:
+        p.error('--slab is an ocean, and cannot be used with --surface land')
+    if args.physics_suite == 'none':
+        p.error('--surface land requires physics')
+    args.lsm = args.lsm or 'noah'
+    args.vegetation = 10 if args.vegetation is None else args.vegetation
+    args.soil = 6 if args.soil is None else args.soil
+    for name, value, last, excluded in [
+            ('vegetation', args.vegetation, 20, EXCLUDED_VEGETATION),
+            ('soil', args.soil, 19, EXCLUDED_SOIL)]:
+        if value in excluded:
+            p.error(f'--{name} {value} is {excluded[value]}, not land that '
+                    'this case supports')
+        if not 1 <= value <= last:
+            p.error(f'--{name} must lie between 1 and {last}')
+    if args.green_fraction is not None and not 0 <= args.green_fraction <= 100:
+        p.error('--green-fraction is in percent, from 0 to 100')
+    if args.albedo is not None and not 0.0 <= args.albedo <= 1.0:
+        p.error('--albedo must lie between 0 and 1')
+    if args.albedo is not None and args.lsm == 'noahmp':
+        p.error('--albedo has no effect with --lsm noahmp, which computes '
+                'the albedo from the vegetation and soil')
+    for name in ['soil_temperature', 'soil_wetness']:
+        values = getattr(args, name)
+        if values is not None and len(values) not in (1, 4):
+            p.error('--' + name.replace('_', '-') + ' takes 1 or 4 values')
+    if args.soil_wetness and min(args.soil_wetness) < 0.0:
+        p.error('--soil-wetness must not be negative')
+
+
 def logical(value):
     """Format a Python bool as a Fortran namelist value.
 
@@ -378,7 +531,8 @@ def parse_args(argv=None):
 
     g = p.add_argument_group('initial state')
     g.add_argument('--sst', type=float, default=300.0,
-                   help='sea surface temperature in K')
+                   help='surface temperature in K, which also sets the '
+                   'default sounding')
     g.add_argument('--sounding', help='sounding file; see README.scm.md')
     g.add_argument('--u', type=float, default=5.0,
                    help='zonal wind of the default sounding in m/s')
@@ -386,6 +540,8 @@ def parse_args(argv=None):
                    help='meridional wind of the default sounding in m/s')
 
     g = p.add_argument_group('surface and physics')
+    g.add_argument('--surface', default='ocean', choices=['ocean', 'land'],
+                   help='kind of surface (default %(default)s)')
     g.add_argument('--slab', action='store_true',
                    help='use the slab ocean in place of a fixed SST')
     g.add_argument('--slab-depth', type=float, default=2.5)
@@ -395,6 +551,32 @@ def parse_args(argv=None):
     g.add_argument('--physics-suite', default='mesoscale_reference',
                    choices=['mesoscale_reference', 'convection_permitting',
                             'none'])
+
+    g = p.add_argument_group('land surface, with --surface land')
+    g.add_argument('--lsm', choices=['noah', 'noahmp'],
+                   help='land surface scheme (default noah)')
+    g.add_argument('--vegetation', type=int,
+                   help='MODIS land use category (default 10, grassland)')
+    g.add_argument('--soil', type=int,
+                   help='STATSGO soil category (default 6, loam)')
+    g.add_argument('--green-fraction', type=float,
+                   help='green vegetation cover in percent (default: from '
+                   'the vegetation table)')
+    g.add_argument('--albedo', type=float,
+                   help='snow-free albedo, for noah only (default: from the '
+                   'vegetation table)')
+    g.add_argument('--soil-wetness', type=float, nargs='+', metavar='W',
+                   help='initial soil moisture, for all layers or for each '
+                   'of the four from the top: 0 is the wilting point and 1 is '
+                   'field capacity (default 0.5)')
+    g.add_argument('--skin-temperature', type=float,
+                   help='initial skin temperature in K (default --sst)')
+    g.add_argument('--soil-temperature', type=float, nargs='+', metavar='T',
+                   help='initial soil temperature in K, for all layers or '
+                   'for each of the four (default: the skin temperature)')
+    g.add_argument('--deep-soil-temperature', type=float,
+                   help='temperature in K below the soil, held fixed '
+                   '(default: that of the lowest layer)')
 
     g = p.add_argument_group('nudging and large-scale forcing')
     g.add_argument('--tau-u', type=float, default=21600.0,
@@ -414,6 +596,7 @@ def parse_args(argv=None):
         p.error('--lat must lie between -90 and 90')
     if args.ny % 2:
         p.error('--ny must be even')
+    check_surface_args(p, args)
     return args
 
 
@@ -445,6 +628,10 @@ def main(argv=None):
         for name in sorted(os.listdir(tables)):
             if name.endswith(('.TBL', '.DBL', '_DATA')):
                 links[name] = os.path.join(tables, name)
+    if args.lsm == 'noahmp':
+        links['NoahmpTable.TBL'] = os.path.join(
+            atm_root, 'src', 'core_atmosphere', 'physics', 'physics_noahmp',
+            'parameters', 'NoahmpTable.TBL')
     if args.physics_suite == 'convection_permitting':
         # Thompson microphysics tables, made by the build_tables program
         for name in THOMPSON_TABLES:
@@ -461,6 +648,9 @@ def main(argv=None):
         fail('these files were not found:\n  ' + '\n  '.join(missing))
     if os.path.isdir(case) and os.listdir(case):
         fail(f'{case} already exists and is not empty')
+
+    land = args.surface == 'land'
+    land_init = land_options(args, tables) if land else {}
 
     os.makedirs(case, exist_ok=True)
     for name, src in links.items():
@@ -488,6 +678,7 @@ def main(argv=None):
             'config_scm_lat': str(args.lat),
             'config_scm_lon': str(args.lon),
             'config_scm_sst': str(args.sst)}}
+    init_options['single_column'].update(land_init)
 
     def edit_init_namelist(text):
         """Set the options of namelist.init_atmosphere.
@@ -535,9 +726,10 @@ def main(argv=None):
     geostrophic = not args.no_geostrophic
     physics = {'config_physics_suite': f"'{args.physics_suite}'"}
     if args.physics_suite != 'none':
-        # The surface is ocean and flat, so neither scheme has anything to do
-        physics.update({'config_lsm_scheme': "'off'",
-                        'config_gwdo_scheme': "'off'"})
+        # There is no terrain, so no gravity wave drag
+        physics.update({
+            'config_lsm_scheme': f"'sf_{args.lsm}'" if land else "'off'",
+            'config_gwdo_scheme': "'off'"})
     if args.slab:
         physics.update({'config_slab_ocean': '.true.',
                         'config_slab_depth': str(args.slab_depth),
@@ -622,6 +814,8 @@ def main(argv=None):
         shutil.copyfile(os.path.join(atm_in, name), os.path.join(case, name))
     with open(os.path.join(case, 'stream_list.atmosphere.output'), 'a') as f:
         f.write(''.join(name + '\n' for name in EXTRA_OUTPUT))
+        if land:
+            f.write(''.join(name + '\n' for name in LAND_OUTPUT))
 
     print(f'Single-column case set up in {case}. Next, in that directory:')
     print('  1. ./init_atmosphere_model')

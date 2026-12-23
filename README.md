@@ -22,7 +22,7 @@ their model.
 SINGLE-COLUMN MODE
 ==================
 
-This branch can run MPAS-Atmosphere as a single column over an ocean surface. See
+This branch can run MPAS-Atmosphere as a single column over an ocean or land surface. See
 [README.scm.md](src/core_atmosphere/dynamics/README.scm.md) for how to build, set
 up, and run it.
 

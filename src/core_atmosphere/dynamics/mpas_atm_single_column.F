@@ -23,7 +23,7 @@
 ! by round-off, the averaging changes the solution by round-off, and leaves the horizontal means of
 ! mass, moisture, and momentum as they were.
 
- use mpas_kind_types, only : RKIND
+ use mpas_kind_types, only : RKIND, StrKIND
  use mpas_derived_types, only : block_type, dm_info, mpas_pool_type, MPAS_LOG_ERR, MPAS_LOG_CRIT
  use mpas_pool_routines, only : mpas_pool_get_array, mpas_pool_get_config, mpas_pool_get_dimension, &
                                 mpas_pool_get_subpool
@@ -46,14 +46,18 @@
 !==================================================================================================
 ! Stop if the domain cannot act as a single column: if it is not a doubly periodic plane, or if its
 ! columns differ to begin with, in which case averaging them would hide a mistake in the setup.
+! Also stop if the options for the surface do not fit the kind of surface, since the model would
+! otherwise run with a land temperature that never changes, or with a slab ocean that does nothing.
 
       implicit none
 
       type (dm_info), intent(in) :: dminfo
       type (block_type), intent(inout) :: block
 
-      type (mpas_pool_type), pointer :: mesh, state
-      logical, pointer :: on_a_sphere, is_periodic, config_apply_lbcs
+      type (mpas_pool_type), pointer :: mesh, state, sfc_input
+      logical, pointer :: on_a_sphere, is_periodic, config_apply_lbcs, config_slab_ocean
+      character (len=StrKIND), pointer :: config_lsm_scheme, config_sfclayer_scheme
+      integer, dimension(:), pointer :: landmask
       integer, pointer :: nCellsSolve, nVertLevels
       real (kind=RKIND), dimension(:,:), pointer :: theta_m, zgrid
       real (kind=RKIND) :: spread_theta, spread_z
@@ -90,6 +94,26 @@
          call mpas_log_write('by up to $r K in theta_m and $r m in the heights of the levels.', &
                              realArgs=[spread_theta, spread_z], messageType=MPAS_LOG_CRIT)
       end if
+
+#ifdef DO_PHYSICS
+      call mpas_pool_get_subpool(block % structs, 'sfc_input', sfc_input)
+      call mpas_pool_get_array(sfc_input, 'landmask', landmask)
+      call mpas_pool_get_config(block % configs, 'config_lsm_scheme', config_lsm_scheme)
+      call mpas_pool_get_config(block % configs, 'config_sfclayer_scheme', config_sfclayer_scheme)
+      call mpas_pool_get_config(block % configs, 'config_slab_ocean', config_slab_ocean)
+
+      if (any(landmask(1:nCellsSolve) == 1)) then
+         if (config_slab_ocean) then
+            call mpas_log_write('config_slab_ocean = .true. has no effect on a single column over land.', &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+         if (trim(config_lsm_scheme) == 'off' .and. trim(config_sfclayer_scheme) /= 'off') then
+            call mpas_log_write('A single column over land requires a land surface scheme: set config_lsm_scheme', &
+                                messageType=MPAS_LOG_ERR)
+            call mpas_log_write('to sf_noah or sf_noahmp.', messageType=MPAS_LOG_CRIT)
+         end if
+      end if
+#endif
 
       call mpas_log_write('Running as a single column: horizontal means replace the state in every time step.')
 

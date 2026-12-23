@@ -4,7 +4,7 @@ A single-column run uses the full dynamical core and physics on a small, doubly
 periodic, planar mesh of hexagons in which every cell holds the same column. The
 user gives one latitude and longitude, which set the insolation, the local time,
 and the Coriolis parameter. The surface is ocean, with a fixed or slab
-temperature. Everything that horizontal gradients would do is prescribed.
+temperature, or land, with an interactive land surface scheme. Everything that horizontal gradients would do is prescribed.
 
 
 Contents: [Build](#build) | [Quick start](#quick-start) |
@@ -13,6 +13,7 @@ Contents: [Build](#build) | [Quick start](#quick-start) |
 [Sounding file](#sounding-file) |
 [Identical columns](#keeping-the-columns-identical) |
 [Large-scale forcing](#large-scale-forcing) | [Slab ocean](#slab-ocean) |
+[Land surface](#land-surface) |
 [Tests](#tests) | [Limitations](#limitations) |
 [Related fixes](#related-fixes-in-the-shared-code)
 
@@ -69,7 +70,8 @@ the full list.
 | `--nx`, `--ny` | 4, 4 | Cells per row, and rows; `ny` must be even |
 | `--dx` | 60000 | Mesh spacing, m; also sets `config_len_disp`, the grid spacing that the scale-aware physics assumes |
 | `--nlevels`, `--ztop`, `--dz-surface` | 60, 30000, 50 | Number of levels, model top (m), and thickness of the lowest layer (m) |
-| `--sst` | 300 | Sea surface temperature, K; the initial value with `--slab` |
+| `--surface` | `ocean` | `ocean` or `land`; the options for land are [below](#land-surface) |
+| `--sst` | 300 | Sea surface temperature, K; the initial value with `--slab`, and the initial skin temperature over land |
 | `--sounding` | RCEMIP sounding for `--sst` | Initial profiles from a file |
 | `--u`, `--v` | 5, 0 | Uniform wind of the default sounding, m/s; ignored with `--sounding` |
 | `--slab`, `--slab-depth`, `--slab-qflux` | off, 2.5, 0 | Slab ocean, its depth (m), and its Q-flux (W/m2) |
@@ -238,10 +240,65 @@ drying and cooling tendency will drift warm. See
 [README.slab_ocean.md](../physics/README.slab_ocean.md).
 
 
+## Land surface
+
+```
+./setup_scm_case.py --surface land --lat 40 --lon 0 --days 2 \
+    --start 2010-07-01_00:00:00 --sounding /path/to/sounding.txt \
+    --case-dir /path/to/my_land
+```
+
+The remaining steps are those of the [quick start](#quick-start). **Give a
+sounding.** The default one is tropical ocean air, which over land soon makes
+clouds and rain.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--lsm` | `noah` | Land surface scheme: `noah` or `noahmp` |
+| `--vegetation` | 10, grassland | MODIS land use category, 1 to 20; not 13 (urban), 15 (ice), or 17 (water) |
+| `--soil` | 6, loam | STATSGO soil category, 1 to 19; not 14 (water) or 16 (ice) |
+| `--green-fraction` | from `VEGPARM.TBL` | Green vegetation cover, percent, rounded to a whole number |
+| `--albedo` | from `VEGPARM.TBL` | Snow-free albedo; `noah` only |
+| `--soil-wetness` | 0.5 | Initial soil moisture: 0 is the wilting point and 1 is field capacity |
+| `--skin-temperature` | `--sst` | Initial skin temperature, K |
+| `--soil-temperature` | skin temperature | Initial soil temperature, K |
+| `--deep-soil-temperature` | that of the lowest layer | Fixed temperature below the soil, K |
+
+`--soil-wetness` and `--soil-temperature` take one value, or four from the top
+layer down. The layers are 0.1, 0.3, 0.6, and 1 m thick. The categories are listed
+in `VEGPARM.TBL` (under `MODIFIED_IGBP_MODIS_NOAH`) and `SOILPARM.TBL` in the case
+directory. The options become `config_scm_*` in `namelist.init_atmosphere`, where
+soil moisture is a volumetric water content.
+
+* **The latitude and longitude do not select a real surface.** They set only the
+  insolation, local time, and Coriolis parameter. Vegetation and soil are what the
+  options say.
+* **Initial soil moisture controls the result.** On a clear July day at 40 N,
+  going from `--soil-wetness 0` to `1` lowered the maximum skin temperature from 55
+  to 35 C and the maximum boundary layer height from 3400 to 1470 m. The deep
+  layers take months or longer to forget their initial state.
+* **The energy budget is not closed.** Both schemes hold the temperature below the
+  soil fixed, which makes it a source or sink of heat. Water that drains from the
+  soil is lost.
+* **The choice of scheme matters.** On the same day the maximum latent heat flux
+  was 467 W/m2 with Noah and 152 W/m2 with Noah-MP, for the same soil moisture.
+* **Noah-MP takes less from the options.** It computes the albedo from its own
+  parameters, and takes the leaf area from a monthly table.
+* **The sign of `grdflx` differs.** The heat flux into the soil by day is negative
+  in Noah and positive in Noah-MP.
+* The greenness and albedo do not vary with the season. There is no snow at the
+  start, but it can fall.
+
+Land runs also write `sfc_albedo`, `z0`, `lai`, `grdflx`, `canwat`, `smstot`,
+`sfcrunoff`, `udrunoff`, and `noahres` to `history.nc`, beside the soil state
+`tslb`, `smois`, and `sh2o`, and `skintemp`. Ignore `sst` over land.
+
+
 ## Tests
 
 Run with gfortran 13 and MPICH on the 4 x 4 mesh, in double precision unless
-noted. "Original" is the code before single-column support was added.
+noted. "Original" is the code before single-column support was added. The clear day
+over land is 1 July at 40 N, from the default sounding with 45% of its water vapor.
 
 | Test | Result |
 | --- | --- |
@@ -257,6 +314,12 @@ noted. "Original" is the code before single-column support was added.
 | Slab, 3 days, with and without a -50 W/m2 Q-flux | Energy budget closes to 1e-10 W/m2, and to 0.015 W/m2 in single precision |
 | Restart after 12 h, fixed SST and slab | Identical to an uninterrupted run |
 | Longitude 0 and 90 E | Surface sunlight peaks at 12 and 06 UTC |
+| Land, Noah and Noah-MP, 10 days | Columns identical to the last bit; also for 18 h in single precision, and for 1 day with 2 MPI tasks (Noah), which match 1 task exactly |
+| Land, restart after 12 h, both schemes | Identical to an uninterrupted run |
+| Land, water budget of soil and canopy over 1 rainy day | Closes to 0.0025 mm with Noah and 1e-5 mm with Noah-MP, for about 4.5 mm of rain |
+| Land, clear day, time steps of 30, 60, 120, and 300 s | Noah: maximum skin temperature within 0.1 K, latent heat flux within 1 W/m2. Noah-MP, 30 and 300 s only: 0.7 K and 4 W/m2, and sensible heat flux 10% lower at 300 s |
+| Land, 8 other vegetation categories and 5 other soils, clear day | Run for 18 h; maximum skin temperature 37 to 49 C |
+| Land, frozen soil at 268 K, 60 N, both schemes | Runs for 18 h; the top layer thaws |
 | New options off, no physics, nudging on | Identical to the original |
 | New options off, full physics | Identical to the original for 1 h and within round-off for 12 h; the unconstrained columns then diverge |
 
@@ -271,7 +334,8 @@ realizations.
 
 ## Limitations
 
-* Ocean surfaces only. There is no land surface or prescribed surface flux.
+* Surface fluxes cannot be prescribed. Land has no terrain, urban area, land ice, or
+  initial snow.
 * Subsidence uses first-order upwind differences, which diffuse with a
   coefficient of `|w| dz / 2`. It does not act on condensate or number
   concentrations.

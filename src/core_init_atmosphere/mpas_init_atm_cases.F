@@ -6930,7 +6930,7 @@ call mpas_log_write('Done with soil consistency check')
    !> \brief Initial conditions for a single-column model
    !> \details
    !>  Fills a doubly periodic planar mesh with one horizontally uniform, hydrostatically balanced
-   !>  ocean column, so that a run on a handful of cells behaves as a single-column model. The
+   !>  column over ocean or land, so that a run on a handful of cells behaves as a single-column model. The
    !>  column is computed once and then copied to every cell. There is deliberately no random
    !>  perturbation: with a horizontally uniform state the columns have nothing to exchange.
    !>
@@ -6959,6 +6959,12 @@ call mpas_log_write('Done with soil consistency check')
       character (len=StrKIND), pointer :: config_scm_sounding_file
       character (len=StrKIND), pointer :: config_specified_zeta_levels
       real (kind=RKIND), pointer :: config_scm_lat, config_scm_lon, config_scm_sst, config_ztop
+
+      logical, pointer :: config_scm_land
+      integer, pointer :: config_scm_vegetation, config_scm_soil
+      real (kind=RKIND), pointer :: config_scm_green_fraction, config_scm_albedo, config_scm_snow_albedo
+      real (kind=RKIND), pointer :: config_scm_skin_temperature, config_scm_deep_soil_temperature
+      character (len=StrKIND), pointer :: config_scm_soil_temperature, config_scm_soil_moisture
 
       logical, pointer :: on_a_sphere, is_periodic
       real (kind=RKIND), pointer :: sphere_radius, nominalMinDc
@@ -6991,11 +6997,12 @@ call mpas_log_write('Done with soil consistency check')
       real (kind=RKIND), dimension(nVertLevels) :: zu, dzw, th1, thm1, qv1, u1, v1
       real (kind=RKIND), dimension(nVertLevels) :: pb1, rb1, rtb1, ppb1, p1, pp1, rr1, rt1, rr_last
 
+      real (kind=RKIND), dimension(4) :: soil_t, soil_m
       real (kind=RKIND), parameter, dimension(4) :: soil_dzs = (/ 0.1_RKIND, 0.3_RKIND, 0.6_RKIND, 1.0_RKIND /)
 
       real (kind=RKIND) :: psfc, pisfc, pitop, pibtop, ptop, ptopb, rcp, rcv, p0
       real (kind=RKIND) :: cof1, cof2, lat, lon, f, resid
-      integer :: iCell, iEdge, eoe, i, k, itr, nz1
+      integer :: iCell, iEdge, eoe, i, k, itr, nz1, istat
 
 
       call mpas_pool_get_config(mesh, 'on_a_sphere', on_a_sphere)
@@ -7283,7 +7290,7 @@ call mpas_log_write('Done with soil consistency check')
       end do
 
       !
-      ! Ocean surface
+      ! Surface: ocean first, some of which is then replaced if the surface is land
       !
       call mpas_pool_get_array(mesh, 'ter', ter)
       call mpas_pool_get_array(mesh, 'landmask', landmask)
@@ -7353,6 +7360,79 @@ call mpas_log_write('Done with soil consistency check')
             zs(k,:) = zs(k-1,:) + 0.5_RKIND * (dzs(k-1,:) + dzs(k,:))
          end if
       end do
+
+      call mpas_pool_get_config(configs, 'config_scm_land', config_scm_land)
+      if (config_scm_land) then
+         call mpas_pool_get_config(configs, 'config_scm_vegetation', config_scm_vegetation)
+         call mpas_pool_get_config(configs, 'config_scm_soil', config_scm_soil)
+         call mpas_pool_get_config(configs, 'config_scm_green_fraction', config_scm_green_fraction)
+         call mpas_pool_get_config(configs, 'config_scm_albedo', config_scm_albedo)
+         call mpas_pool_get_config(configs, 'config_scm_snow_albedo', config_scm_snow_albedo)
+         call mpas_pool_get_config(configs, 'config_scm_skin_temperature', config_scm_skin_temperature)
+         call mpas_pool_get_config(configs, 'config_scm_deep_soil_temperature', config_scm_deep_soil_temperature)
+         call mpas_pool_get_config(configs, 'config_scm_soil_temperature', config_scm_soil_temperature)
+         call mpas_pool_get_config(configs, 'config_scm_soil_moisture', config_scm_soil_moisture)
+
+         if (nSoilLevels /= 4) then
+            call mpas_log_write('A land surface in the single-column case requires config_nsoillevels = 4.', &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+         if (config_scm_vegetation < 1 .or. config_scm_vegetation > 20 .or. config_scm_vegetation == 13 .or. &
+             config_scm_vegetation == isice_lu .or. config_scm_vegetation == iswater_lu) then
+            call mpas_log_write('config_scm_vegetation must lie between 1 and 20, and must not be 13 (urban),', &
+                                messageType=MPAS_LOG_ERR)
+            call mpas_log_write('15 (ice), or 17 (water).', messageType=MPAS_LOG_CRIT)
+         end if
+         if (config_scm_soil < 1 .or. config_scm_soil > 19 .or. config_scm_soil == 14 .or. &
+             config_scm_soil == 16) then
+            call mpas_log_write('config_scm_soil must lie between 1 and 19, and must not be 14 (water) or 16 (ice).', &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+         if (config_scm_green_fraction < 0.0_RKIND .or. config_scm_green_fraction > 100.0_RKIND) then
+            call mpas_log_write('config_scm_green_fraction must lie between 0 and 100 percent.', &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+         if (min(config_scm_albedo, config_scm_snow_albedo) < 0.0_RKIND .or. &
+             max(config_scm_albedo, config_scm_snow_albedo) > 1.0_RKIND) then
+            call mpas_log_write('config_scm_albedo and config_scm_snow_albedo must lie between 0 and 1.', &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+
+         read(config_scm_soil_temperature, *, iostat=istat) soil_t(:)
+         if (istat == 0) read(config_scm_soil_moisture, *, iostat=istat) soil_m(:)
+         if (istat /= 0) then
+            call mpas_log_write('config_scm_soil_temperature and config_scm_soil_moisture must each hold four numbers.', &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+         if (minval(soil_m) <= 0.0_RKIND .or. maxval(soil_m) >= 1.0_RKIND) then
+            call mpas_log_write('config_scm_soil_moisture must lie between 0 and 1.', messageType=MPAS_LOG_CRIT)
+         end if
+
+         landmask(:) = 1
+         xland(:) = 1.0_RKIND
+         lu_index(:) = config_scm_vegetation
+         soilcat_top(:) = config_scm_soil
+         snoalb(:) = config_scm_snow_albedo
+
+         ! The monthly fields are in percent. Whole numbers are interpolated between equal months
+         ! without error, and the Noah scheme compares the result with the annual maximum
+         greenfrac(:,:) = anint(config_scm_green_fraction)
+         vegfra(:) = anint(config_scm_green_fraction)
+         shdmin(:) = anint(config_scm_green_fraction)
+         shdmax(:) = anint(config_scm_green_fraction)
+         albedo12m(:,:) = 100.0_RKIND * config_scm_albedo
+         sfc_albbck(:) = config_scm_albedo
+
+         ! There is no sea, but the model reads a value
+         sst(:) = config_scm_skin_temperature
+         skintemp(:) = config_scm_skin_temperature
+         tmn(:) = config_scm_deep_soil_temperature
+         do k = 1, nSoilLevels
+            tslb(k,:) = soil_t(k)
+            smois(k,:) = soil_m(k)
+            sh2o(k,:) = soil_m(k)       ! the land surface scheme finds how much of it is frozen
+         end do
+      end if
 
    end subroutine init_atm_case_scm
 

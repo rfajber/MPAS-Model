@@ -67,7 +67,7 @@
                                         9 = lateral boundary conditions update file for use with real-data simulations \newline
                                         10 = idealized LES case \newline
                                         13 = CAM-MPAS 3-d grid with specified topography and zeta levels \newline
-                                        14 = single-column model: horizontally uniform ocean on a doubly periodic plane, from a text sounding"
+                                        14 = single-column model: horizontally uniform ocean or land on a doubly periodic plane, from a text sounding"
                      possible_values="1 -- 10, 13, or 14"/>
 
                 <nml_option name="config_calendar_type" type="character" default_value="gregorian" in_defaults="false"
@@ -346,6 +346,56 @@
                      units="K"
                      description="Initial sea surface temperature in the single-column case"
                      possible_values="Positive real values"/>
+
+                <nml_option name="config_scm_land" type="logical" default_value="false"
+                     units="-"
+                     description="Whether the surface is land in the single-column case. The options below apply only if it is, and config_scm_sst only if it is not"
+                     possible_values="true or false"/>
+
+                <nml_option name="config_scm_vegetation" type="integer" default_value="10"
+                     units="-"
+                     description="Land use category over land in the single-column case, from the MODIFIED_IGBP_MODIS_NOAH data set"
+                     possible_values="1 -- 20, except 13 (urban), 15 (ice), and 17 (water)"/>
+
+                <nml_option name="config_scm_soil" type="integer" default_value="6"
+                     units="-"
+                     description="STATSGO soil category over land in the single-column case"
+                     possible_values="1 -- 19, except 14 (water) and 16 (ice)"/>
+
+                <nml_option name="config_scm_green_fraction" type="real" default_value="80.0"
+                     units="percent"
+                     description="Green vegetation fraction over land in the single-column case, the same in every month. It is rounded to a whole percent, for which the interpolation between months is exact; the Noah scheme would otherwise see a value just below the annual maximum and use the minimum leaf area"
+                     possible_values="0 to 100"/>
+
+                <nml_option name="config_scm_albedo" type="real" default_value="0.19"
+                     units="-"
+                     description="Snow-free surface albedo over land in the single-column case, the same in every month. The Noah-MP scheme computes its own instead"
+                     possible_values="0 to 1"/>
+
+                <nml_option name="config_scm_snow_albedo" type="real" default_value="0.70"
+                     units="-"
+                     description="Maximum albedo of deep snow over land in the single-column case"
+                     possible_values="0 to 1"/>
+
+                <nml_option name="config_scm_skin_temperature" type="real" default_value="300.0"
+                     units="K"
+                     description="Initial skin temperature over land in the single-column case"
+                     possible_values="Positive real values"/>
+
+                <nml_option name="config_scm_deep_soil_temperature" type="real" default_value="300.0"
+                     units="K"
+                     description="Temperature below the lowest soil layer over land in the single-column case, which the land surface schemes hold fixed"
+                     possible_values="Positive real values"/>
+
+                <nml_option name="config_scm_soil_temperature" type="character" default_value="300.0 300.0 300.0 300.0"
+                     units="K"
+                     description="Initial temperatures of the four soil layers over land in the single-column case, from the top down"
+                     possible_values="Four positive real values separated by spaces"/>
+
+                <nml_option name="config_scm_soil_moisture" type="character" default_value="0.1975 0.1975 0.1975 0.1975"
+                     units="m^3 m^{-3}"
+                     description="Initial volumetric water content of the four soil layers over land in the single-column case, from the top down"
+                     possible_values="Four real values between 0 and 1 separated by spaces"/>
         </nml_record>
 
         <nml_record name="physics" in_defaults="false">
