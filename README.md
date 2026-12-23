@@ -19,6 +19,13 @@ high-level data types, communication routines, and I/O routines. By using MPAS,
 developers can leverage pre-existing code and focus more on development of
 their model.
 
+SINGLE-COLUMN MODE
+==================
+
+This branch can run MPAS-Atmosphere as a single column over an ocean surface. See
+[README.scm.md](src/core_atmosphere/dynamics/README.scm.md) for how to build, set
+up, and run it.
+
 BUILDING
 ========
 

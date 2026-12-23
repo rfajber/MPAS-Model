@@ -7,9 +7,38 @@ and the Coriolis parameter. The surface is ocean, with a fixed or slab
 temperature. Everything that horizontal gradients would do is prescribed.
 
 
+Contents: [Build](#build) | [Quick start](#quick-start) |
+[Setup options](#setup-options) | [Example](#example-a-forced-slab-ocean-column) |
+[Output](#output) | [Restarting](#restarting) | [Pieces](#pieces) |
+[Sounding file](#sounding-file) |
+[Identical columns](#keeping-the-columns-identical) |
+[Large-scale forcing](#large-scale-forcing) | [Slab ocean](#slab-ocean) |
+[Tests](#tests) | [Limitations](#limitations) |
+[Related fixes](#related-fixes-in-the-shared-code)
+
+
+## Build
+
+Build both cores in the top directory of the MPAS tree. `PNETCDF` must point to
+a PnetCDF library built with the same MPI library as MPAS. For gfortran:
+
+```
+make -j4 gnu CORE=atmosphere AUTOCLEAN=true
+make -j4 gnu CORE=init_atmosphere AUTOCLEAN=true
+```
+
+`AUTOCLEAN=true` lets the second core be built in the same tree as the first; both
+executables remain. Rebuild both cores when coming from a branch without
+single-column support, because the Registry of each has changed. For the
+`convection_permitting` suite, also run `./build_tables` once in that directory.
+
+The scripts need Python 3 with `numpy` and `netCDF4`. The mesh is generated, so
+no mesh file has to be downloaded.
+
+
 ## Quick start
 
-Build both cores, then from `scripts/` (needs Python with `numpy` and `netCDF4`):
+From `scripts/`:
 
 ```
 ./setup_scm_case.py --lat 15 --lon 0 --case-dir /path/to/my_scm
@@ -20,13 +49,101 @@ cd /path/to/my_scm
 ./extract_scm_column.py history.nc -o column.nc
 ```
 
-`setup_scm_case.py --help` lists the options. The defaults are a 4 x 4 mesh, 60
-levels up to 30 km, the RCEMIP sounding for a 300-K SST, a 5 m/s zonal wind, and
-the `mesoscale_reference` suite. `--dx` (60 km) sets both the mesh spacing and
-`config_len_disp`, the grid spacing that the scale-aware physics assumes.
+This runs 10 days of radiative-convective equilibrium over a 300-K ocean, which
+took about 2.5 minutes on one core. One MPI task is enough for 16 cells.
 
-If the two cores were built in separate trees, give the second with
-`--init-root`.
+The forcing step is needed in every run, even without large-scale forcing: the
+file it writes also holds the target and geostrophic wind.
+
+
+## Setup options
+
+`--lat`, `--lon`, and `--case-dir` are required. `setup_scm_case.py --help` gives
+the full list.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--start`, `--days` | `2000-03-21_00:00:00`, 10 | Start (UTC) and length of the run |
+| `--dt` | 300 | Time step, s; shorten it along with `--dx` |
+| `--output-hours` | 1 | Hours between output |
+| `--nx`, `--ny` | 4, 4 | Cells per row, and rows; `ny` must be even |
+| `--dx` | 60000 | Mesh spacing, m; also sets `config_len_disp`, the grid spacing that the scale-aware physics assumes |
+| `--nlevels`, `--ztop`, `--dz-surface` | 60, 30000, 50 | Number of levels, model top (m), and thickness of the lowest layer (m) |
+| `--sst` | 300 | Sea surface temperature, K; the initial value with `--slab` |
+| `--sounding` | RCEMIP sounding for `--sst` | Initial profiles from a file |
+| `--u`, `--v` | 5, 0 | Uniform wind of the default sounding, m/s; ignored with `--sounding` |
+| `--slab`, `--slab-depth`, `--slab-qflux` | off, 2.5, 0 | Slab ocean, its depth (m), and its Q-flux (W/m2) |
+| `--physics-suite` | `mesoscale_reference` | Also `convection_permitting` or `none` |
+| `--tau-u`, `--tau-theta`, `--tau-qv` | 21600, 0, 0 | Relaxation times, s; 0 turns relaxation off |
+| `--no-geostrophic` | | Leave out the geostrophic force |
+| `--advection`, `--subsidence` | off | Large-scale forcing |
+| `--mpas-root`, `--init-root` | this repository | Trees in which the cores were built, if elsewhere |
+
+Anything else can be changed in the namelist and streams files of the case
+directory before running.
+
+
+## Example: a forced slab-ocean column
+
+A column in the tropics whose slab ocean exports 50 W/m2, with subsidence and
+advective cooling in the troposphere. Write the profiles to `forcing.txt`:
+
+```
+z      w       theta_adv
+0      0.0    -1.0e-5
+2000  -0.005  -1.0e-5
+15000  0.0     0.0
+```
+
+Then set up and run the case:
+
+```
+./setup_scm_case.py --lat 15 --lon 0 --days 2 --slab --slab-qflux -50 \
+    --advection --subsidence --case-dir /path/to/forced
+cd /path/to/forced
+./init_atmosphere_model
+./write_scm_forcing.py scm.init.nc --profile /path/to/forcing.txt
+./atmosphere_model
+./extract_scm_column.py history.nc -o column.nc
+```
+
+The profiles have an effect only if the matching flags, here `--advection` and
+`--subsidence`, were given at setup. These numbers illustrate the format and are
+not a tuned case.
+
+
+## Output
+
+`history.nc` holds all cells. `column.nc` holds the first one, without the mesh,
+after a check that the columns agree. Useful fields:
+
+| Field | Meaning |
+| --- | --- |
+| `theta`, `qv`, `qc`, `pressure`, `zgrid` | State, and heights of the layer interfaces |
+| `uReconstructZonal`, `uReconstructMeridional` | Wind |
+| `w` | Resolved vertical velocity; does not include prescribed subsidence |
+| `rainc`, `rainnc` | Accumulated rain from the convection scheme and the microphysics, mm |
+| `sst`, `hfx`, `lh`, `swdnb`, `swupb`, `lwdnb`, `lwupb` | Surface temperature and energy fluxes |
+| `slab_energy_input` | Accumulated energy taken up by the slab, J/m2 |
+| `nudging_dtheta`, `nudging_dqv` | Tendencies from relaxation |
+| `ls_dtheta`, `ls_dqv` | Tendencies from prescribed advection and subsidence |
+| `rthdynten`, `rqvdynten` | Large-scale forcing seen by the convection scheme |
+
+
+## Restarting
+
+Restart files are written every 10 days; change the `output_interval` of the
+`restart` stream in `streams.atmosphere` if needed. To restart, set in
+`namelist.atmosphere`:
+
+- `config_do_restart = true`
+- `config_start_time` to the time of the restart file
+- `config_run_duration` to the remaining time
+
+**Rename `history.nc` first**, because the restarted run overwrites it. Keep the
+original `scm_forcing.nc`: `write_scm_forcing.py` counts the hours of its profiles
+from `config_start_time`, so running it again after this change would shift them.
+Choose `--days` long enough at setup for the forcing file to cover the whole run.
 
 
 ## Pieces
@@ -76,14 +193,20 @@ and read the `lbc_in` stream.
 | `config_nudging_in_cu_forcing` | always on | Convection schemes count nudging as large-scale forcing |
 
 By default only the wind is relaxed, over 6 hours, together with the geostrophic
-force. Profiles are given to `write_scm_forcing.py` as text tables:
+force. Profiles are given to `write_scm_forcing.py` as text tables like the one in
+the example above. The first line names the columns:
 
-```
-z      w       theta_adv
-0      0.0    -1.0e-5
-2000  -0.005  -1.0e-5
-15000  0.0     0.0
-```
+| Column | Meaning |
+| --- | --- |
+| `z` | Height, m; required, and increasing |
+| `theta`, `qv` | Targets for relaxation, K and kg/kg |
+| `u`, `v` | Target wind and geostrophic wind, m/s |
+| `w` | Large-scale vertical velocity, m/s |
+| `theta_adv`, `qv_adv` | Large-scale tendencies, K/s and kg/kg/s |
+
+Columns that are left out take the initial profile, or zero for `w` and the
+tendencies. Values are interpolated in height, and held constant beyond the first
+and last heights.
 
 `--profile 0:a.txt --profile 48:b.txt` makes the forcing vary linearly from one
 to the other over 48 hours. To resolve changes shorter than a day, first shorten
