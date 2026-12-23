@@ -119,10 +119,11 @@
 ! Step a slab ocean of fixed depth forward by one time step, driven by the net downward energy flux
 ! at the surface, in place of a prescribed sea surface temperature.
 !
-!     rho_w * c_w * h * d(sst)/dt = swdnb - swupb + lwdnb - lwupb - hfx - lh
+!     rho_w * c_w * h * d(sst)/dt = swdnb - swupb + lwdnb - lwupb - hfx - lh + qflux
 !
-! There is no ocean heat transport and no freezing: the slab temperature is free to fall below the
-! freezing point of sea water, and nothing constrains it other than the surface energy budget.
+! The only ocean heat transport is qflux, the constant config_slab_qflux, which is zero by default.
+! There is no freezing: the slab temperature is free to fall below the freezing point of sea water,
+! and nothing constrains it other than the surface energy budget.
 !
 ! ENERGY CONSERVATION. This routine is called from physics_timetracker at the top of the time step,
 ! before the physics drivers run, so every flux it reads is the value that the atmosphere and the
@@ -153,6 +154,7 @@
 !local pointers:
  real(kind=RKIND),pointer:: config_slab_depth
  real(kind=RKIND),pointer:: config_slab_albedo
+ real(kind=RKIND),pointer:: config_slab_qflux
  integer,pointer:: nCellsSolve
 
  integer,dimension(:),pointer:: landmask
@@ -173,6 +175,7 @@
 
  call mpas_pool_get_config(configs,'config_slab_depth' ,config_slab_depth )
  call mpas_pool_get_config(configs,'config_slab_albedo',config_slab_albedo)
+ call mpas_pool_get_config(configs,'config_slab_qflux' ,config_slab_qflux )
 
  call mpas_pool_get_dimension(mesh,'nCellsSolve',nCellsSolve)
 
@@ -197,7 +200,7 @@
 
     !net downward energy flux into the ocean. hfx and lh are defined positive upward.
     flux_net = swdnb(iCell) - swupb(iCell) + lwdnb(iCell) - lwupb(iCell) &
-               - hfx(iCell) - lh(iCell)
+               - hfx(iCell) - lh(iCell) + config_slab_qflux
 
     sst(iCell) = sst(iCell) + flux_net * dt / heat_capacity
 

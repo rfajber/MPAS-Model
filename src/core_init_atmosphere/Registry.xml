@@ -66,8 +66,9 @@
                                         8 = surface field (SST, sea-ice) update file for use with real-data simulations \newline
                                         9 = lateral boundary conditions update file for use with real-data simulations \newline
                                         10 = idealized LES case \newline
-                                        13 = CAM-MPAS 3-d grid with specified topography and zeta levels"
-                     possible_values="1 -- 10, or 13"/>
+                                        13 = CAM-MPAS 3-d grid with specified topography and zeta levels \newline
+                                        14 = single-column model: horizontally uniform ocean on a doubly periodic plane, from a text sounding"
+                     possible_values="1 -- 10, 13, or 14"/>
 
                 <nml_option name="config_calendar_type" type="character" default_value="gregorian" in_defaults="false"
                      units="-"
@@ -323,6 +324,28 @@
                      units="-"
                      description="Whether to switch sea-ice threshold from 0.5 to 0.02"
                      possible_values="true or false"/>
+        </nml_record>
+
+        <nml_record name="single_column" in_defaults="false">
+                <nml_option name="config_scm_sounding_file" type="character" default_value="scm_sounding.txt"
+                     units="-"
+                     description="Text file with the sounding for the single-column case (config_init_case = 14). Lines starting with '#' are ignored; the first remaining line holds the surface pressure (Pa) and every later line holds height (m), potential temperature (K), water vapor mixing ratio (kg/kg), and zonal and meridional wind (m/s), in order of increasing height"
+                     possible_values="Any valid filename"/>
+
+                <nml_option name="config_scm_lat" type="real" default_value="0.0"
+                     units="degrees_north"
+                     description="Latitude given to every cell, edge, and vertex in the single-column case; sets both the solar geometry and the Coriolis parameter"
+                     possible_values="Real values between -90 and 90"/>
+
+                <nml_option name="config_scm_lon" type="real" default_value="0.0"
+                     units="degrees_east"
+                     description="Longitude given to every cell, edge, and vertex in the single-column case"
+                     possible_values="Real values between -360 and 360"/>
+
+                <nml_option name="config_scm_sst" type="real" default_value="300.0"
+                     units="K"
+                     description="Initial sea surface temperature in the single-column case"
+                     possible_values="Positive real values"/>
         </nml_record>
 
         <nml_record name="physics" in_defaults="false">

@@ -19,7 +19,7 @@ module mpas_atm_boundaries
     use mpas_derived_types, only : mpas_pool_type, mpas_clock_type, block_type, mpas_time_type, mpas_timeInterval_type, MPAS_NOW, &
                                    MPAS_STREAM_LATEST_BEFORE, MPAS_STREAM_EARLIEST_STRICTLY_AFTER, &
                                    MPAS_streamManager_type
-    use mpas_pool_routines, only : mpas_pool_get_array, mpas_pool_get_dimension, mpas_pool_get_subpool, mpas_pool_shift_time_levels
+    use mpas_pool_routines, only : mpas_pool_get_package, mpas_pool_get_array, mpas_pool_get_dimension, mpas_pool_get_subpool, mpas_pool_shift_time_levels
     use mpas_kind_types, only : RKIND, StrKIND
     use mpas_timekeeping, only : mpas_get_clock_time, mpas_get_timeInterval, mpas_set_time, operator(-)
 #ifdef __NVCOMPILER
@@ -135,6 +135,9 @@ module mpas_atm_boundaries
         integer :: iEdge, iCell, k, j
         integer :: cell1, cell2
         integer :: timeErr
+        logical, pointer :: ls_advectionActive
+        real (kind=RKIND), dimension(:,:), pointer :: theta_adv, qv_adv
+        real (kind=RKIND), dimension(:,:), pointer :: lbc_tend_theta_adv, lbc_tend_qv_adv
 
 
         ierr = 0
@@ -192,6 +195,22 @@ module mpas_atm_boundaries
         call mpas_pool_get_array(lbc, 'lbc_rho_zz', rho_zz, 2)
         call mpas_pool_get_array(lbc, 'lbc_rho', rho, 2)
         call mpas_pool_get_array(lbc, 'lbc_scalars', scalars, 2)
+
+        ! The prescribed large-scale tendencies are allocated only if they are in use
+        nullify(theta_adv)
+        nullify(qv_adv)
+        nullify(ls_advectionActive)
+        call mpas_pool_get_package(block % packages, 'ls_advectionActive', ls_advectionActive)
+        if (associated(ls_advectionActive)) then
+            if (ls_advectionActive) then
+                call mpas_pool_get_array(lbc, 'lbc_theta_adv', theta_adv, 2)
+                call mpas_pool_get_array(lbc, 'lbc_qv_adv', qv_adv, 2)
+                if (.not. firstCall) then
+                    call mpas_pool_get_array(lbc, 'lbc_theta_adv', lbc_tend_theta_adv, 1)
+                    call mpas_pool_get_array(lbc, 'lbc_qv_adv', lbc_tend_qv_adv, 1)
+                end if
+            end if
+        end if
 
         call mpas_pool_get_array(mesh, 'cellsOnEdge', cellsOnEdge)
         call mpas_pool_get_dimension(mesh, 'nCells', nCells_ptr)
@@ -284,6 +303,12 @@ module mpas_atm_boundaries
 
 
             dt = 1.0_RKIND / dt
+
+            ! Prescribed large-scale tendencies are not used on accelerators, so these stay on the host
+            if (associated(theta_adv) .and. associated(qv_adv)) then
+                lbc_tend_theta_adv(:,:) = (theta_adv(:,:) - lbc_tend_theta_adv(:,:)) * dt
+                lbc_tend_qv_adv(:,:) = (qv_adv(:,:) - lbc_tend_qv_adv(:,:)) * dt
+            end if
 
             !$acc parallel default(present)
             !$acc loop gang vector collapse(2)

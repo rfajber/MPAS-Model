@@ -319,6 +319,7 @@ set(ATMOSPHERE_CORE_DYNAMICS_SOURCES
     mpas_atm_held_suarez.F
     mpas_atm_iau.F
     mpas_atm_nudging.F
+    mpas_atm_single_column.F
     mpas_atm_time_integration.F)
 list(TRANSFORM ATMOSPHERE_CORE_DYNAMICS_SOURCES PREPEND dynamics/)
 

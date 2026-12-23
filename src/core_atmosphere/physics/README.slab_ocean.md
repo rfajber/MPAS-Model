@@ -18,12 +18,13 @@ columns. Every ocean cell is an independent heat reservoir.
 At every cell with `landmask == 0`:
 
 ```
-rho_w * c_w * h * d(sst)/dt = swdnb - swupb + lwdnb - lwupb - hfx - lh
+rho_w * c_w * h * d(sst)/dt = swdnb - swupb + lwdnb - lwupb - hfx - lh + qflux
 ```
 
 using `rho_w = 1000 kg m^-3` and `c_w = 4181 J kg^-1 K^-1`, with `h` set by
 `config_slab_depth`. The right-hand side is the net *downward* energy flux;
-`hfx` and `lh` are defined positive upward and so enter negatively.
+`hfx` and `lh` are defined positive upward and so enter negatively. `qflux` is the
+constant `config_slab_qflux`.
 
 After stepping the temperature the routine also sets `skintemp` to the new `sst`,
 since that is how the surface schemes see the ocean, and pins `sfc_albedo` to
@@ -40,6 +41,7 @@ the generated `namelist.atmosphere`, so they must be added by hand.
 | `config_slab_ocean` | `.false.` | Master switch |
 | `config_slab_depth` | `2.5` | Mixed layer depth, m |
 | `config_slab_albedo` | `0.07` | Fixed surface albedo at slab points |
+| `config_slab_qflux` | `0.` | Constant heat flux into the slab, W m^-2; negative values cool it |
 
 ```
 &physics
@@ -153,10 +155,11 @@ synoptic response of the surface is far faster than the real ocean's.
 
 * **First time step.** On a cold start the flux fields are zero (Registry real
   fields default to `0.0`) and the physics drivers have not yet run, so the first
-  update is a no-op. No spurious energy enters the budget.
-* **Restart.** `sst` and `slab_energy_input` are both in the restart stream, so a
-  restarted run resumes with the correct surface state and a continuous energy
-  accumulation.
+  update is a no-op, apart from `config_slab_qflux`. No spurious energy enters the budget.
+* **Restart.** `sst`, `slab_energy_input`, and all six fluxes that drive the slab
+  are in the restart stream, so a restarted run reproduces an uninterrupted one.
+  The four radiative fluxes were added later: with restart files from before then,
+  the first step after the restart leaves radiation out of the budget.
 * **Albedo.** `config_slab_albedo` is reapplied every time step, so it overrides
   whatever the albedo climatology or land-surface scheme would otherwise set over
   water. This is what keeps `swupb` consistent with `swdnb` in the budget.
@@ -168,9 +171,13 @@ synoptic response of the surface is far faster than the real ocean's.
   regardless of `xice`, and nothing stops the temperature falling below the
   freezing point of sea water. This is intended, but it means results are not
   physically meaningful anywhere ice would form in reality.
-* **No Q-flux.** With no ocean heat transport the meridional temperature gradient
+* **Uniform Q-flux only.** `config_slab_qflux` is one number for every point, which
+  suits single-column runs. It cannot represent ocean heat transport between
+  latitudes, so in a global run the meridional temperature gradient
   is set purely by the local energy balance, so expect a warmer tropics and colder
   poles than observed.
 * **No horizontal coupling.** Columns do not exchange heat, so there is nothing to
   damp small-scale SST structure other than the atmosphere itself.
-* **Not run.** The slab has not been exercised in a simulation.
+* **Run only as a single column.** The slab has been run for 3 days in a single
+  column (see [README.scm.md](../dynamics/README.scm.md)), where its energy budget
+  closed to round-off. It has not been run on a global mesh.

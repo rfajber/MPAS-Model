@@ -546,6 +546,7 @@ use mpas_stream_manager
  integer,pointer:: nCells
  real(kind=RKIND),dimension(:),pointer:: latCell,lonCell
  real(kind=RKIND),dimension(:,:),pointer:: east,north
+ logical,pointer:: on_a_sphere
 
 !local variables:
  integer:: iCell
@@ -558,6 +559,17 @@ use mpas_stream_manager
  call mpas_pool_get_array(mesh,'lonCell',lonCell)
  call mpas_pool_get_array(mesh,'east'   ,east   )
  call mpas_pool_get_array(mesh,'north'  ,north  )
+
+!On a plane, x is east and y is north whatever latitudes and longitudes the cells are given. The
+!expressions for the sphere below would return directions that do not lie in the plane:
+ call mpas_pool_get_config(mesh,'on_a_sphere',on_a_sphere)
+ if(.not. on_a_sphere) then
+    do iCell = 1, nCells
+       east(:,iCell)  = (/1._RKIND,0._RKIND,0._RKIND/)
+       north(:,iCell) = (/0._RKIND,1._RKIND,0._RKIND/)
+    end do
+    return
+ end if
 
 !Compute unit vectors in east and north directions for each cell:
  do iCell = 1, nCells

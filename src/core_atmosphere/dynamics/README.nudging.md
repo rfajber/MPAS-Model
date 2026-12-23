@@ -75,6 +75,14 @@ All options live in the `nudging` record of `namelist.atmosphere`.
 | `config_nudging_ztop` | real | `0.` | Height AGL above which the full nudging strength is applied, in metres |
 | `config_nudging_filter_tau` | real | `0.` | Timescale of the temporal low-pass filter on the departure, in seconds; non-positive disables it |
 | `config_nudging_filter_stages` | integer | `2` | Number of cascaded first-order sections in that filter |
+| `config_nudging_geostrophic` | logical | `.false.` | Add the pressure gradient force that balances the driving wind; planar meshes only |
+| `config_ls_advection` | logical | `.false.` | Add the tendencies `lbc_theta_adv` and `lbc_qv_adv` |
+| `config_ls_subsidence` | logical | `.false.` | Add vertical advection by `lbc_w` |
+| `config_nudging_in_cu_forcing` | logical | `.false.` | Count the nudging as large-scale forcing in the Grell-Freitas and new Tiedtke schemes |
+
+The last four are meant for single-column runs and are described in
+[README.scm.md](README.scm.md). They are not written into a generated
+`namelist.atmosphere`.
 
 A non-positive timescale disables nudging of that variable, so individual fields
 can be switched off without rebuilding.

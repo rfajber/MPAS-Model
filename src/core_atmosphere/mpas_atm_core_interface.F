@@ -123,6 +123,10 @@ module atm_core_interface
       logical, pointer :: limited_areaActive
       logical, pointer :: config_apply_lbcs
       logical, pointer :: nudgingActive
+      logical, pointer :: ls_advectionActive
+      logical, pointer :: config_ls_advection
+      logical, pointer :: config_ls_subsidence
+      logical, pointer :: config_nudging_geostrophic
       logical, pointer :: config_apply_nudging
       logical, pointer :: nudging_filterActive
       real (kind=RKIND), pointer :: config_nudging_filter_tau
@@ -195,6 +199,27 @@ module atm_core_interface
          nudgingActive = .true.
       else
          nudgingActive = .false.
+      end if
+
+      nullify(config_ls_advection)
+      call mpas_pool_get_config(configs, 'config_ls_advection', config_ls_advection)
+
+      nullify(ls_advectionActive)
+      call mpas_pool_get_package(packages, 'ls_advectionActive', ls_advectionActive)
+
+      ls_advectionActive = (config_apply_nudging .and. config_ls_advection)
+
+      nullify(config_ls_subsidence)
+      call mpas_pool_get_config(configs, 'config_ls_subsidence', config_ls_subsidence)
+      nullify(config_nudging_geostrophic)
+      call mpas_pool_get_config(configs, 'config_nudging_geostrophic', config_nudging_geostrophic)
+
+      if (.not. config_apply_nudging .and. &
+          (config_ls_advection .or. config_ls_subsidence .or. config_nudging_geostrophic)) then
+         call mpas_log_write('config_ls_advection, config_ls_subsidence, and config_nudging_geostrophic', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('have no effect unless config_apply_nudging = .true.', messageType=MPAS_LOG_ERR)
+         ierr = ierr + 1
       end if
 
       nullify(config_nudging_filter_tau)

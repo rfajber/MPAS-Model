@@ -410,6 +410,8 @@ module atm_core
 
    subroutine atm_mpas_init_block(dminfo, stream_manager, block, mesh, dt)
    
+      use mpas_atm_single_column, only : single_column_check, single_column_average, &
+                                         single_column_average_winds
       use atm_time_integration
       use mpas_rbf_interpolation
       use mpas_vector_reconstruction
@@ -467,6 +469,7 @@ module atm_core
 
       logical, pointer :: config_do_restart, config_do_DAcycling
       logical, pointer :: config_land_nudging
+      logical, pointer :: config_single_column
 
       logical, pointer :: on_a_sphere
       real (kind=RKIND), pointer :: sphere_radius
@@ -609,6 +612,13 @@ module atm_core
                            )
       call mpas_reconstruct_2d_d2h(mesh, u, uReconstructX, uReconstructY, uReconstructZ, &
                uReconstructZonal, uReconstructMeridional)
+
+      call mpas_pool_get_config(block % configs, 'config_single_column', config_single_column)
+      if (config_single_column) then
+         call single_column_check(dminfo, block)
+         if (.not. config_do_restart) call single_column_average(dminfo, block, 1)
+         call single_column_average_winds(dminfo, block)
+      end if
    
 #ifdef DO_PHYSICS
       !proceed with initialization of physics parameterization if moist_physics is set to true:

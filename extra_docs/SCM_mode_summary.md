@@ -1,8 +1,21 @@
 # Running MPAS-Atmosphere as a single-column model
 
 This note summarizes what would have to change to run MPAS-Atmosphere in a
-single-column (SCM) mode. It describes proposed changes only; nothing here has
-been implemented.
+single-column (SCM) mode. It was written before the mode existed.
+
+**Update:** a single-column mode now exists; see
+[README.scm.md](../src/core_atmosphere/dynamics/README.scm.md). It was built
+differently in places, and testing showed two statements in section 1 to be
+wrong:
+
+- Columns do not stay identical. Round-off differences grow to about 1 K within
+  12 hours with full physics, so `config_single_column` averages them away.
+  Nor does the resolved vertical velocity stay 0, since heating expands the
+  column.
+- A latitude on a planar mesh is harmless to the dynamics, but was not to the
+  physics, whose wind tendencies were applied in the wrong direction.
+
+Prescribed surface fluxes and radiative heating have not been implemented.
 
 MPAS has no SCM mode. The practical route, and the one WRF's single-column case
 (`em_scm_xy`) uses, is a tiny doubly periodic planar mesh where every column
@@ -153,7 +166,5 @@ physics driver, which differs in details such as how `rthdynten` reaches GF.
 
 ## Status
 
-This is an analysis based on reading the code. None of it has been implemented
-or tested. The claims about planar-mesh behaviour, such as columns staying
-identical and the minimum periodic mesh size, would need a short test run to
-confirm.
+This was an analysis based on reading the code. See the update at the top for
+what has since been implemented and tested.

@@ -354,6 +354,13 @@
                      possible_values="true or false; this option must be set to true for limited-area simulations and false for global simulations"/>
 	</nml_record>
 
+        <nml_record name="single_column" in_defaults="false">
+                <nml_option name="config_single_column" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Whether to replace the state by its horizontal mean in every time step, so that a doubly periodic planar mesh whose columns start out the same acts as a single column. Without this, moist instability amplifies round-off differences between the columns until the domain resolves convective overturning"
+                     possible_values="true or false; requires a doubly periodic planar mesh"/>
+        </nml_record>
+
         <nml_record name="nudging" in_defaults="true">
                 <nml_option name="config_apply_nudging" type="logical" default_value="false"
                      units="-"
@@ -391,6 +398,22 @@
                      units="s"
                      description="Relaxation timescale for the ice-friendly aerosol number concentration; requires the aerosol-aware Thompson microphysics"
                      possible_values="Positive real values; a non-positive value disables nudging of the ice-friendly aerosol number"/>
+                <nml_option name="config_nudging_geostrophic" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Whether to treat the horizontal wind in the 'lbc_in' stream as a geostrophic wind, adding the horizontal pressure gradient force that balances it. For doubly periodic planar meshes with a constant Coriolis parameter; may be used with or without relaxation of the wind"
+                     possible_values="true or false; when true, u_init and v_init in the initial conditions must be zero"/>
+                <nml_option name="config_ls_advection" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Whether to add the prescribed large-scale tendencies of potential temperature and water vapor given by lbc_theta_adv and lbc_qv_adv in the 'lbc_in' stream"
+                     possible_values="true or false; requires config_apply_nudging = true"/>
+                <nml_option name="config_ls_subsidence" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Whether to add vertical advection of potential temperature, water vapor, and horizontal wind by the large-scale vertical velocity given by lbc_w in the 'lbc_in' stream. For doubly periodic domains, which cannot develop a mean vertical velocity of their own"
+                     possible_values="true or false; requires config_apply_nudging = true"/>
+                <nml_option name="config_nudging_in_cu_forcing" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Whether the convection schemes that close on the large-scale tendencies of potential temperature and water vapor should count the nudging tendencies as part of them. The tendencies from config_ls_advection and config_ls_subsidence are always counted"
+                     possible_values="true or false; affects only the cu_grell_freitas and cu_ntiedtke schemes"/>
                 <nml_option name="config_nudging_filter_tau" type="real" default_value="0."
                      units="s"
                      description="Timescale of the temporal low-pass filter applied to the model-minus-driver departure before it is relaxed, making the nudging selective for slowly evolving scales"
@@ -562,6 +585,7 @@
                 <package name="iau" description="Incremental Analysis Update"/>
                 <package name="limited_area" description="Limited-area simulations, which have lateral boundaries"/>
                 <package name="nudging" description="Relaxation of the model state toward a driving state"/>
+                <package name="ls_advection" description="Prescribed large-scale advective tendencies"/>
                 <package name="nudging_filter" description="Temporal low-pass filtering of the nudging departure"/>
                 <package name="nudging_filter_aerosols" description="Temporal low-pass filtering of the nudged aerosol number departure"/>
                 <package name="held_suarez" description="Held-Suarez idealized forcing"/>
@@ -1013,6 +1037,12 @@
 			<var_struct name="diag_physics_noahmp"/>
 			<var_struct name="nudging"/>
 			<var_struct name="slab_ocean"/>
+			<!-- The slab is stepped with the fluxes of the previous time step, before the radiation
+			     has been called, so a restart needs these as well as hfx and lh. -->
+			<var name="swdnb" packages="slab_ocean"/>
+			<var name="swupb" packages="slab_ocean"/>
+			<var name="lwdnb" packages="slab_ocean"/>
+			<var name="lwupb" packages="slab_ocean"/>
 			<var_struct name="land_nudging"/>
 #endif
 		</stream>
@@ -1305,6 +1335,8 @@
                         <var name="lbc_w" />
                         <var name="lbc_rho" />
                         <var name="lbc_theta" />
+                        <var name="lbc_theta_adv" packages="ls_advection"/>
+                        <var name="lbc_qv_adv" packages="ls_advection"/>
                         <var_array name="lbc_scalars" />
 
                 </stream>
@@ -2253,6 +2285,14 @@
                 <var name="lbc_theta" type="real" dimensions="nVertLevels nCells Time" units="K s^{-2}"
                      description="Lateral boundary tendency of theta"/>
 
+                <var name="lbc_theta_adv" type="real" dimensions="nVertLevels nCells Time" units="K s^{-1}"
+                     packages="ls_advection"
+                     description="Prescribed large-scale tendency of potential temperature"/>
+
+                <var name="lbc_qv_adv" type="real" dimensions="nVertLevels nCells Time" units="kg kg^{-1} s^{-1}"
+                     packages="ls_advection"
+                     description="Prescribed large-scale tendency of water vapor mixing ratio"/>
+
                 <var name="lbc_rtheta_m" type="real" dimensions="nVertLevels nCells Time" units="kg K m^{-3} s^{-2}"
                      description="Lateral boundary tendency of rho_zz-coupled theta_m"/>
 
@@ -2447,6 +2487,11 @@
                      units="m"
                      description="depth of the slab ocean mixed layer, which together with the heat capacity of sea water sets the thermal inertia of the surface"
                      possible_values="Positive real values; shallower slabs equilibrate faster"/>
+
+                <nml_option name="config_slab_qflux" type="real" default_value="0." in_defaults="false"
+                     units="W m^{-2}"
+                     description="constant heat flux into the slab ocean standing in for ocean heat transport convergence; positive values warm the slab, and negative values export heat as in the tropics"
+                     possible_values="Real values"/>
 
                 <nml_option name="config_slab_albedo" type="real" default_value="0.07" in_defaults="false"
                      units="-"
@@ -4192,6 +4237,24 @@
                 <var name="hs_k_v" type="real"
                      dimensions="nVertLevels nEdges Time" units="s^{-1}"
                      description="Rayleigh damping rate of the Held-Suarez forcing, averaged to edges"/>
+
+        </var_struct>
+
+        <var_struct name="nudging_diag" time_levs="1" packages="nudging">
+
+                <!-- The tendencies that the nudging module applied over the last time step. They are
+                     recomputed every step, so they are not carried in the restart stream. -->
+                <var name="nudging_dtheta" type="real" dimensions="nVertLevels nCells Time" units="K s^{-1}"
+                     description="Tendency of potential temperature from nudging"/>
+
+                <var name="nudging_dqv" type="real" dimensions="nVertLevels nCells Time" units="kg kg^{-1} s^{-1}"
+                     description="Tendency of water vapor mixing ratio from nudging"/>
+
+                <var name="ls_dtheta" type="real" dimensions="nVertLevels nCells Time" units="K s^{-1}"
+                     description="Tendency of potential temperature from prescribed large-scale advection and subsidence"/>
+
+                <var name="ls_dqv" type="real" dimensions="nVertLevels nCells Time" units="kg kg^{-1} s^{-1}"
+                     description="Tendency of water vapor mixing ratio from prescribed large-scale advection and subsidence"/>
 
         </var_struct>
 

@@ -37,6 +37,7 @@ module atm_time_integration
    
    use mpas_atm_iau
    use mpas_atm_nudging
+   use mpas_atm_single_column, only : single_column_average, single_column_average_winds
    use mpas_atm_held_suarez
    use mpas_atm_dissipation_models
 
@@ -1926,6 +1927,7 @@ module atm_time_integration
       integer :: nCells, nEdges, nVertices, nEdgesSolve, nVertLevels, num_scalars
 
       character(len=StrKIND), pointer :: config_IAU_option
+      logical, pointer :: config_single_column
       logical, pointer :: config_apply_nudging
       logical, pointer :: config_held_suarez
 
@@ -2772,6 +2774,32 @@ module atm_time_integration
       end if
 
       !
+      ! keep all columns the same in single-column runs; everything after this is column physics
+      !
+      call mpas_pool_get_config(block % configs, 'config_single_column', config_single_column)
+      if (config_single_column) then
+         call single_column_average(domain % dminfo, block, 2)
+
+         ! These depend on the winds and densities that were just replaced. A restart computes them
+         ! from the replaced fields, so it must be done here too for the two to agree exactly.
+         allocate(ke_vertex(nVertLevels,nVertices+1))
+         ke_vertex(:,:) = 0.0_RKIND
+         allocate(ke_edge(nVertLevels,nEdges+1))
+         ke_edge(:,:) = 0.0_RKIND
+!$OMP PARALLEL DO
+         do thread=1,nThreads
+            call atm_compute_solve_diagnostics(dt, state, 2, diag, mesh, block % configs, &
+                                               cellThreadStart(thread), cellThreadEnd(thread), &
+                                               vertexThreadStart(thread), vertexThreadEnd(thread), &
+                                               edgeThreadStart(thread), edgeThreadEnd(thread))
+         end do
+!$OMP END PARALLEL DO
+         deallocate(ke_vertex)
+         deallocate(ke_edge)
+         call exchange_halo_group(domain, 'dynamics:w,pv_edge,rho_edge', config_gpu_aware_mpi)
+      end if
+
+      !
       ! reconstruct full velocity vectors at cell centers:
       !
       call mpas_pool_get_array(state, 'u', u, 2)
@@ -2790,6 +2818,9 @@ module atm_time_integration
                             lACC = .true.           &
                            )
 
+      if (config_single_column) then
+         call single_column_average_winds(domain % dminfo, block)
+      end if
 
       !
       ! call to parameterizations of cloud microphysics. calculation of the tendency of water vapor to horizontal and
@@ -2832,6 +2863,12 @@ module atm_time_integration
                rthdynten(k,iCell) = fac_m*(rthdynten(k,iCell)-theta_local*rv/rgas*rqvdynten(k,iCell))
             end do
          end do
+
+         ! These hold only advection by the resolved flow, so tendencies that stand in for
+         ! large-scale motion have to be added for the convection schemes to respond to them
+         if (config_apply_nudging) then
+            call nudging_add_to_cu_forcing(block, rthdynten, rqvdynten)
+         end if
 
       end if
 

@@ -418,10 +418,30 @@ module init_atm_cases
             block_ptr => block_ptr % next
          end do
 
+      else if (config_init_case == 14 ) then
+
+         call mpas_log_write(' single-column case ')
+         block_ptr => domain % blocklist
+         do while (associated(block_ptr))
+
+            call mpas_pool_get_dimension(block_ptr % dimensions, 'nCells', nCells)
+            call mpas_pool_get_dimension(block_ptr % dimensions, 'nVertLevels', nVertLevels)
+
+            call mpas_pool_get_subpool(block_ptr % structs, 'mesh', mesh)
+            call mpas_pool_get_subpool(block_ptr % structs, 'fg', fg)
+            call mpas_pool_get_subpool(block_ptr % structs, 'state', state)
+            call mpas_pool_get_subpool(block_ptr % structs, 'diag', diag)
+
+            call init_atm_case_scm(domain % dminfo, mesh, fg, nCells, nVertLevels, state, diag, block_ptr % configs)
+            call decouple_variables(mesh, nCells, nVertLevels, state, diag)
+
+            block_ptr => block_ptr % next
+         end do
+
       else
 
          call mpas_log_write(' ***********************************************************', messageType=MPAS_LOG_ERR)
-         call mpas_log_write(' Only test cases 1 through 10 and 13 are currently supported.', messageType=MPAS_LOG_ERR)
+         call mpas_log_write(' Only test cases 1 through 10, 13, and 14 are currently supported.', messageType=MPAS_LOG_ERR)
          call mpas_log_write(' ***********************************************************', messageType=MPAS_LOG_CRIT)
 
       end if
@@ -6901,6 +6921,577 @@ call mpas_log_write('Done with soil consistency check')
       end if 
 
    end function atm_get_sounding_2
+
+!-----------
+
+   !-----------------------------------------------------------------------
+   !  routine init_atm_case_scm
+   !
+   !> \brief Initial conditions for a single-column model
+   !> \details
+   !>  Fills a doubly periodic planar mesh with one horizontally uniform, hydrostatically balanced
+   !>  ocean column, so that a run on a handful of cells behaves as a single-column model. The
+   !>  column is computed once and then copied to every cell. There is deliberately no random
+   !>  perturbation: with a horizontally uniform state the columns have nothing to exchange.
+   !>
+   !>  config_scm_lat and config_scm_lon replace whatever latitudes and longitudes are in the mesh
+   !>  file, and the Coriolis parameter is computed from the same latitude, so that the solar
+   !>  geometry and the rotation cannot disagree.
+   !>
+   !>  u_init and v_init are set to zero. The dynamics uses them as a geostrophic wind that is
+   !>  constant in time; here the geostrophic wind is instead supplied through the nudging
+   !>  module (config_nudging_geostrophic in the atmosphere core).
+   !
+   !-----------------------------------------------------------------------
+   subroutine init_atm_case_scm(dminfo, mesh, fg, nCells, nVertLevels, state, diag, configs)
+
+      implicit none
+
+      type (dm_info), intent(in) :: dminfo
+      type (mpas_pool_type), intent(inout) :: mesh
+      type (mpas_pool_type), intent(inout) :: fg
+      integer, intent(in) :: nCells
+      integer, intent(in) :: nVertLevels
+      type (mpas_pool_type), intent(inout) :: state
+      type (mpas_pool_type), intent(inout) :: diag
+      type (mpas_pool_type), intent(inout) :: configs
+
+      character (len=StrKIND), pointer :: config_scm_sounding_file
+      character (len=StrKIND), pointer :: config_specified_zeta_levels
+      real (kind=RKIND), pointer :: config_scm_lat, config_scm_lon, config_scm_sst, config_ztop
+
+      logical, pointer :: on_a_sphere, is_periodic
+      real (kind=RKIND), pointer :: sphere_radius, nominalMinDc
+      real (kind=RKIND), pointer :: cf1, cf2, cf3
+      integer, pointer :: nEdges, nVertices, maxEdges, nSoilLevels
+      integer, pointer :: index_qv
+      integer, pointer :: isice_lu, iswater_lu
+      character (len=StrKIND), pointer :: mminlu
+
+      integer, dimension(:), pointer :: nEdgesOnEdge, landmask, lu_index, soilcat_top
+      integer, dimension(:,:), pointer :: edgesOnEdge
+      real (kind=RKIND), dimension(:), pointer :: latCell, lonCell, latEdge, lonEdge, latVertex, lonVertex
+      real (kind=RKIND), dimension(:), pointer :: fEdge, fVertex, angleEdge, dcEdge
+      real (kind=RKIND), dimension(:), pointer :: rdzw, dzu, rdzu, fzm, fzp, u_init, v_init, qv_init
+      real (kind=RKIND), dimension(:), pointer :: ter, snoalb, shdmin, shdmax
+      real (kind=RKIND), dimension(:), pointer :: xland, sst, skintemp, tmn, xice, seaice, snow, snowc, snowh
+      real (kind=RKIND), dimension(:), pointer :: vegfra, sfc_albbck
+      real (kind=RKIND), dimension(:,:), pointer :: tslb, smois, sh2o, smcrel, dz, dzs, zs, albedo12m, greenfrac
+      real (kind=RKIND), dimension(:,:), pointer :: weightsOnEdge
+      real (kind=RKIND), dimension(:,:), pointer :: zgrid, zz, zxu, hx, dss, t_init
+      real (kind=RKIND), dimension(:,:), pointer :: ppb, pb, rb, tb, rtb, p, cqw, pp, rr, rt
+      real (kind=RKIND), dimension(:,:), pointer :: rho_zz, t, u, w, ru, rw, v
+      real (kind=RKIND), dimension(:,:,:), pointer :: scalars, zb, zb3
+
+      real (kind=RKIND), dimension(:), pointer :: specified_zw
+      real (kind=RKIND), dimension(:,:), allocatable :: snd
+
+      ! The column that is copied to every cell
+      real (kind=RKIND), dimension(nVertLevels+1) :: zw
+      real (kind=RKIND), dimension(nVertLevels) :: zu, dzw, th1, thm1, qv1, u1, v1
+      real (kind=RKIND), dimension(nVertLevels) :: pb1, rb1, rtb1, ppb1, p1, pp1, rr1, rt1, rr_last
+
+      real (kind=RKIND), parameter, dimension(4) :: soil_dzs = (/ 0.1_RKIND, 0.3_RKIND, 0.6_RKIND, 1.0_RKIND /)
+
+      real (kind=RKIND) :: psfc, pisfc, pitop, pibtop, ptop, ptopb, rcp, rcv, p0
+      real (kind=RKIND) :: cof1, cof2, lat, lon, f, resid
+      integer :: iCell, iEdge, eoe, i, k, itr, nz1
+
+
+      call mpas_pool_get_config(mesh, 'on_a_sphere', on_a_sphere)
+      call mpas_pool_get_config(mesh, 'is_periodic', is_periodic)
+      call mpas_pool_get_config(mesh, 'sphere_radius', sphere_radius)
+      call mpas_pool_get_config(configs, 'config_ztop', config_ztop)
+      call mpas_pool_get_config(configs, 'config_specified_zeta_levels', config_specified_zeta_levels)
+      call mpas_pool_get_config(configs, 'config_scm_sounding_file', config_scm_sounding_file)
+      call mpas_pool_get_config(configs, 'config_scm_lat', config_scm_lat)
+      call mpas_pool_get_config(configs, 'config_scm_lon', config_scm_lon)
+      call mpas_pool_get_config(configs, 'config_scm_sst', config_scm_sst)
+
+      if (on_a_sphere .or. .not. is_periodic) then
+         call mpas_log_write('The single-column case requires a doubly periodic planar mesh: the mesh file', &
+                             messageType=MPAS_LOG_ERR)
+         call mpas_log_write('must have on_a_sphere = "NO" and is_periodic = "YES".', messageType=MPAS_LOG_CRIT)
+      end if
+      if (abs(config_scm_lat) > 90.0_RKIND) then
+         call mpas_log_write('config_scm_lat must lie between -90 and 90 degrees.', messageType=MPAS_LOG_CRIT)
+      end if
+
+      nz1 = nVertLevels
+      p0 = 1.0e5_RKIND
+      rcp = rgas / cp
+      rcv = rgas / (cp - rgas)
+
+      call mpas_pool_get_dimension(mesh, 'nEdges', nEdges)
+      call mpas_pool_get_dimension(mesh, 'nVertices', nVertices)
+      call mpas_pool_get_dimension(mesh, 'maxEdges', maxEdges)
+      call mpas_pool_get_dimension(mesh, 'nSoilLevels', nSoilLevels)
+
+      !
+      ! Location, rotation, and horizontal operators
+      !
+      call mpas_pool_get_array(mesh, 'latCell', latCell)
+      call mpas_pool_get_array(mesh, 'lonCell', lonCell)
+      call mpas_pool_get_array(mesh, 'latEdge', latEdge)
+      call mpas_pool_get_array(mesh, 'lonEdge', lonEdge)
+      call mpas_pool_get_array(mesh, 'latVertex', latVertex)
+      call mpas_pool_get_array(mesh, 'lonVertex', lonVertex)
+      call mpas_pool_get_array(mesh, 'fEdge', fEdge)
+      call mpas_pool_get_array(mesh, 'fVertex', fVertex)
+      call mpas_pool_get_array(mesh, 'angleEdge', angleEdge)
+      call mpas_pool_get_array(mesh, 'dcEdge', dcEdge)
+      call mpas_pool_get_array(mesh, 'nominalMinDc', nominalMinDc)
+      call mpas_pool_get_array(mesh, 'weightsOnEdge', weightsOnEdge)
+      call mpas_pool_get_array(mesh, 'nEdgesOnEdge', nEdgesOnEdge)
+      call mpas_pool_get_array(mesh, 'edgesOnEdge', edgesOnEdge)
+
+      lat = config_scm_lat * pii / 180.0_RKIND
+      lon = config_scm_lon * pii / 180.0_RKIND
+      f = 2.0_RKIND * omega * sin(lat)
+
+      latCell(:) = lat
+      lonCell(:) = lon
+      latEdge(:) = lat
+      lonEdge(:) = lon
+      latVertex(:) = lat
+      lonVertex(:) = lon
+      fEdge(:) = f
+      fVertex(:) = f
+      nominalMinDc = dcEdge(1)
+
+      call mpas_log_write(' SCM latitude, longitude (degrees), f (s^{-1}) = $r $r $r', &
+                          realArgs=(/config_scm_lat, config_scm_lon, f/))
+
+      call atm_initialize_advection_rk(mesh, nCells, nEdges, maxEdges, on_a_sphere, sphere_radius)
+      call atm_initialize_deformation_weights(mesh, nCells, on_a_sphere, sphere_radius)
+
+      !
+      ! Vertical grid: layer interfaces from a file if one is given, and uniform otherwise
+      !
+      if (len_trim(config_specified_zeta_levels) > 0) then
+         if (read_text_array(dminfo, trim(config_specified_zeta_levels), specified_zw) /= 0) then
+            call mpas_log_write('Could not read the layer interfaces from '//trim(config_specified_zeta_levels), &
+                                messageType=MPAS_LOG_CRIT)
+         end if
+         if (size(specified_zw) /= nz1 + 1) then
+            call mpas_log_write('config_specified_zeta_levels has $i values, but config_nvertlevels + 1 = $i', &
+                                intArgs=(/size(specified_zw), nz1 + 1/), messageType=MPAS_LOG_CRIT)
+         end if
+         zw(:) = specified_zw(:)
+         deallocate(specified_zw)
+         if (zw(1) /= 0.0_RKIND) then
+            call mpas_log_write('The first of the config_specified_zeta_levels must be zero.', messageType=MPAS_LOG_CRIT)
+         end if
+      else
+         do k = 1, nz1 + 1
+            zw(k) = real(k-1, RKIND) * config_ztop / real(nz1, RKIND)
+         end do
+      end if
+
+      call mpas_pool_get_array(mesh, 'rdzw', rdzw)
+      call mpas_pool_get_array(mesh, 'dzu', dzu)
+      call mpas_pool_get_array(mesh, 'rdzu', rdzu)
+      call mpas_pool_get_array(mesh, 'fzm', fzm)
+      call mpas_pool_get_array(mesh, 'fzp', fzp)
+      call mpas_pool_get_array(mesh, 'cf1', cf1)
+      call mpas_pool_get_array(mesh, 'cf2', cf2)
+      call mpas_pool_get_array(mesh, 'cf3', cf3)
+
+      do k = 1, nz1
+         dzw(k) = zw(k+1) - zw(k)
+         if (dzw(k) <= 0.0_RKIND) then
+            call mpas_log_write('Layer interfaces must increase with height.', messageType=MPAS_LOG_CRIT)
+         end if
+         rdzw(k) = 1.0_RKIND / dzw(k)
+         zu(k) = 0.5_RKIND * (zw(k) + zw(k+1))
+      end do
+      do k = 2, nz1
+         dzu(k) = 0.5_RKIND * (dzw(k) + dzw(k-1))
+         rdzu(k) = 1.0_RKIND / dzu(k)
+         fzp(k) = 0.5_RKIND * dzw(k) / dzu(k)
+         fzm(k) = 0.5_RKIND * dzw(k-1) / dzu(k)
+      end do
+      cof1 = (2.0_RKIND*dzu(2) + dzu(3)) / (dzu(2) + dzu(3)) * dzw(1) / dzu(2)
+      cof2 = dzu(2) / (dzu(2) + dzu(3)) * dzw(1) / dzu(3)
+      cf1 = fzp(2) + cof1
+      cf2 = fzm(2) - cof1 - cof2
+      cf3 = cof2
+
+      call mpas_pool_get_array(mesh, 'zgrid', zgrid)
+      call mpas_pool_get_array(mesh, 'zz', zz)
+      call mpas_pool_get_array(mesh, 'zxu', zxu)
+      call mpas_pool_get_array(mesh, 'zb', zb)
+      call mpas_pool_get_array(mesh, 'zb3', zb3)
+      call mpas_pool_get_array(mesh, 'hx', hx)
+      call mpas_pool_get_array(mesh, 'dss', dss)
+
+      hx(:,:) = 0.0_RKIND
+      zxu(:,:) = 0.0_RKIND
+      zb(:,:,:) = 0.0_RKIND
+      zb3(:,:,:) = 0.0_RKIND
+      dss(:,:) = 0.0_RKIND
+      zz(:,:) = 1.0_RKIND
+      do iCell = 1, nCells
+         zgrid(:,iCell) = zw(:)
+      end do
+
+      !
+      ! Sounding, interpolated linearly in height and held constant beyond its ends
+      !
+      call read_scm_sounding(dminfo, trim(config_scm_sounding_file), psfc, snd)
+
+      if (snd(1,size(snd,2)) < zu(nz1)) then
+         call mpas_log_write('The sounding ends at $r m, below the highest model layer at $r m. Its last values '// &
+                             'will be used above, which makes potential temperature constant there.', &
+                             realArgs=(/snd(1,size(snd,2)), zu(nz1)/), messageType=MPAS_LOG_WARN)
+      end if
+
+      do k = 1, nz1
+         th1(k) = scm_interp(snd(1,:), snd(2,:), zu(k))
+         qv1(k) = scm_interp(snd(1,:), snd(3,:), zu(k))
+         u1(k)  = scm_interp(snd(1,:), snd(4,:), zu(k))
+         v1(k)  = scm_interp(snd(1,:), snd(5,:), zu(k))
+      end do
+      deallocate(snd)
+      thm1(:) = th1(:) * (1.0_RKIND + rvord * qv1(:))
+
+      !
+      ! Exner function integrated upward from the surface pressure, for the dry reference state,
+      ! whose potential temperature is that of the sounding, and for the full moist state
+      !
+      pisfc = (psfc / p0)**rcp
+
+      pb1(1) = pisfc - 0.5_RKIND * dzw(1) * gravity / (cp * th1(1))
+      p1(1) = pisfc - 0.5_RKIND * dzw(1) * gravity * (1.0_RKIND + qv1(1)) / (cp * thm1(1))
+      do k = 2, nz1
+         pb1(k) = pb1(k-1) - dzu(k) * gravity / (cp * 0.5_RKIND * (th1(k) + th1(k-1)))
+         p1(k) = p1(k-1) - dzu(k) * gravity * (1.0_RKIND + 0.5_RKIND * (qv1(k) + qv1(k-1))) &
+                                            / (cp * 0.5_RKIND * (thm1(k) + thm1(k-1)))
+      end do
+      pibtop = pb1(nz1) - 0.5_RKIND * dzw(nz1) * gravity / (cp * th1(nz1))
+      pitop = p1(nz1) - 0.5_RKIND * dzw(nz1) * gravity * (1.0_RKIND + qv1(nz1)) / (cp * thm1(nz1))
+      if (pitop <= 0.0_RKIND .or. pibtop <= 0.0_RKIND) then
+         call mpas_log_write('The sounding is too cold for the model top: pressure falls to zero below it.', &
+                             messageType=MPAS_LOG_CRIT)
+      end if
+      ptopb = p0 * pibtop**(1.0_RKIND/rcp)
+      ptop = p0 * pitop**(1.0_RKIND/rcp)
+
+      do k = 1, nz1
+         rb1(k) = pb1(k)**(1.0_RKIND/rcv) / ((rgas/p0) * th1(k))
+         rtb1(k) = rb1(k) * th1(k)
+         ppb1(k) = p0 * (rgas * rtb1(k) / p0)**(cp/cv)
+         rr1(k) = p1(k)**(1.0_RKIND/rcv) / ((rgas/p0) * thm1(k)) - rb1(k)
+      end do
+
+      !
+      ! Adjust the density until the pressure perturbation satisfies the same discrete hydrostatic
+      ! equation that the vertical momentum equation of the dynamics uses, so that the run does not
+      ! begin with an acoustic adjustment
+      !
+      resid = 0.0_RKIND
+      do itr = 1, 50
+         rr_last(:) = rr1(:)
+         pp1(nz1) = ptop - ptopb + 0.5_RKIND * dzw(nz1) * gravity * (rr1(nz1) + (rr1(nz1) + rb1(nz1)) * qv1(nz1))
+         do k = nz1-1, 1, -1
+            pp1(k) = pp1(k+1) + dzu(k+1) * gravity * ( &
+                        fzm(k+1) * (rb1(k+1) * qv1(k+1) + rr1(k+1) * (1.0_RKIND + qv1(k+1))) &
+                      + fzp(k+1) * (rb1(k)   * qv1(k)   + rr1(k)   * (1.0_RKIND + qv1(k))))
+         end do
+         do k = 1, nz1
+            rt1(k) = (pp1(k) / rgas - rtb1(k) * (p1(k) - pb1(k))) / p1(k)
+            p1(k) = ((rgas/p0) * (rtb1(k) + rt1(k)))**rcv
+            rr1(k) = (rt1(k) - rb1(k) * (thm1(k) - th1(k))) / thm1(k)
+         end do
+         resid = maxval(abs(rr1(:) - rr_last(:)) / rb1(:))
+      end do
+      call mpas_log_write(' SCM hydrostatic balance: last relative change in density = $r', realArgs=(/resid/))
+
+      call mpas_log_write(' k, z (m), pressure (Pa), theta (K), qv (kg/kg), u, v (m/s)')
+      do k = 1, nz1
+         call mpas_log_write('$i $r $r $r $r $r $r', intArgs=(/k/), &
+                             realArgs=(/zu(k), pp1(k) + ppb1(k), th1(k), qv1(k), u1(k), v1(k)/))
+      end do
+
+      !
+      ! Copy the column to every cell
+      !
+      call mpas_pool_get_array(diag, 'pressure_base', ppb)
+      call mpas_pool_get_array(diag, 'exner_base', pb)
+      call mpas_pool_get_array(diag, 'rho_base', rb)
+      call mpas_pool_get_array(diag, 'theta_base', tb)
+      call mpas_pool_get_array(diag, 'rtheta_base', rtb)
+      call mpas_pool_get_array(diag, 'exner', p)
+      call mpas_pool_get_array(diag, 'cqw', cqw)
+      call mpas_pool_get_array(diag, 'pressure_p', pp)
+      call mpas_pool_get_array(diag, 'rho_p', rr)
+      call mpas_pool_get_array(diag, 'rtheta_p', rt)
+      call mpas_pool_get_array(diag, 'ru', ru)
+      call mpas_pool_get_array(diag, 'rw', rw)
+      call mpas_pool_get_array(diag, 'v', v)
+      call mpas_pool_get_array(state, 'rho_zz', rho_zz)
+      call mpas_pool_get_array(state, 'theta_m', t)
+      call mpas_pool_get_array(state, 'u', u)
+      call mpas_pool_get_array(state, 'w', w)
+      call mpas_pool_get_array(state, 'scalars', scalars)
+      call mpas_pool_get_dimension(state, 'index_qv', index_qv)
+      call mpas_pool_get_array(mesh, 't_init', t_init)
+      call mpas_pool_get_array(mesh, 'u_init', u_init)
+      call mpas_pool_get_array(mesh, 'v_init', v_init)
+      call mpas_pool_get_array(mesh, 'qv_init', qv_init)
+
+      scalars(:,:,:) = 0.0_RKIND
+      cqw(:,:) = 1.0_RKIND
+      do iCell = 1, nCells
+         ppb(:,iCell) = ppb1(:)
+         pb(:,iCell) = pb1(:)
+         rb(:,iCell) = rb1(:)
+         tb(:,iCell) = th1(:)
+         rtb(:,iCell) = rtb1(:)
+         p(:,iCell) = p1(:)
+         pp(:,iCell) = pp1(:)
+         rr(:,iCell) = rr1(:)
+         rt(:,iCell) = rt1(:)
+         rho_zz(:,iCell) = rb1(:) + rr1(:)
+         t(:,iCell) = thm1(:)
+         t_init(:,iCell) = thm1(:)
+         scalars(index_qv,:,iCell) = qv1(:)
+         do k = 2, nz1
+            cqw(k,iCell) = 1.0_RKIND / (1.0_RKIND + 0.5_RKIND * (qv1(k) + qv1(k-1)))
+         end do
+      end do
+      w(:,:) = 0.0_RKIND
+      rw(:,:) = 0.0_RKIND
+      qv_init(:) = qv1(:)
+      u_init(:) = 0.0_RKIND
+      v_init(:) = 0.0_RKIND
+
+      ! angleEdge is the angle from east to the positive normal of an edge, so the normal
+      ! component of a vector (u,v) is u*cos(angleEdge) + v*sin(angleEdge)
+      do iEdge = 1, nEdges
+         u(:,iEdge) = u1(:) * cos(angleEdge(iEdge)) + v1(:) * sin(angleEdge(iEdge))
+         ru(:,iEdge) = (rb1(:) + rr1(:)) * u(:,iEdge)
+      end do
+      v(:,:) = 0.0_RKIND
+      do iEdge = 1, nEdges
+         do i = 1, nEdgesOnEdge(iEdge)
+            eoe = edgesOnEdge(i,iEdge)
+            if (eoe > 0 .and. eoe <= nEdges) then
+               v(:,iEdge) = v(:,iEdge) + weightsOnEdge(i,iEdge) * u(:,eoe)
+            end if
+         end do
+      end do
+
+      !
+      ! Ocean surface
+      !
+      call mpas_pool_get_array(mesh, 'ter', ter)
+      call mpas_pool_get_array(mesh, 'landmask', landmask)
+      call mpas_pool_get_array(mesh, 'lu_index', lu_index)
+      call mpas_pool_get_array(mesh, 'soilcat_top', soilcat_top)
+      call mpas_pool_get_array(mesh, 'mminlu', mminlu)
+      call mpas_pool_get_array(mesh, 'isice_lu', isice_lu)
+      call mpas_pool_get_array(mesh, 'iswater_lu', iswater_lu)
+      call mpas_pool_get_array(mesh, 'snoalb', snoalb)
+      call mpas_pool_get_array(mesh, 'shdmin', shdmin)
+      call mpas_pool_get_array(mesh, 'shdmax', shdmax)
+      call mpas_pool_get_array(mesh, 'albedo12m', albedo12m)
+      call mpas_pool_get_array(mesh, 'greenfrac', greenfrac)
+      call mpas_pool_get_array(fg, 'xland', xland)
+      call mpas_pool_get_array(fg, 'sst', sst)
+      call mpas_pool_get_array(fg, 'skintemp', skintemp)
+      call mpas_pool_get_array(fg, 'tmn', tmn)
+      call mpas_pool_get_array(fg, 'xice', xice)
+      call mpas_pool_get_array(fg, 'seaice', seaice)
+      call mpas_pool_get_array(fg, 'snow', snow)
+      call mpas_pool_get_array(fg, 'snowc', snowc)
+      call mpas_pool_get_array(fg, 'snowh', snowh)
+      call mpas_pool_get_array(fg, 'vegfra', vegfra)
+      call mpas_pool_get_array(fg, 'sfc_albbck', sfc_albbck)
+      call mpas_pool_get_array(fg, 'tslb', tslb)
+      call mpas_pool_get_array(fg, 'smois', smois)
+      call mpas_pool_get_array(fg, 'sh2o', sh2o)
+      call mpas_pool_get_array(fg, 'smcrel', smcrel)
+      call mpas_pool_get_array(fg, 'dz', dz)
+      call mpas_pool_get_array(fg, 'dzs', dzs)
+      call mpas_pool_get_array(fg, 'zs', zs)
+
+      ! Water is category 17, and ice category 15, of the MODIS land use data; water is soil category 14
+      mminlu = 'MODIFIED_IGBP_MODIS_NOAH'
+      iswater_lu = 17
+      isice_lu = 15
+      ter(:) = 0.0_RKIND
+      landmask(:) = 0
+      xland(:) = 2.0_RKIND
+      lu_index(:) = iswater_lu
+      soilcat_top(:) = 14
+      snoalb(:) = 0.08_RKIND
+      shdmin(:) = 0.0_RKIND
+      shdmax(:) = 0.0_RKIND
+      albedo12m(:,:) = 0.08_RKIND
+      greenfrac(:,:) = 0.0_RKIND
+      vegfra(:) = 0.0_RKIND
+      sfc_albbck(:) = 0.08_RKIND
+      xice(:) = 0.0_RKIND
+      seaice(:) = 0.0_RKIND
+      snow(:) = 0.0_RKIND
+      snowc(:) = 0.0_RKIND
+      snowh(:) = 0.0_RKIND
+      sst(:) = config_scm_sst
+      skintemp(:) = config_scm_sst
+      tmn(:) = config_scm_sst
+      tslb(:,:) = config_scm_sst
+      smois(:,:) = 1.0_RKIND
+      sh2o(:,:) = 1.0_RKIND
+      smcrel(:,:) = 0.0_RKIND
+      do k = 1, nSoilLevels
+         dzs(k,:) = soil_dzs(min(k,4))
+         dz(k,:) = dzs(k,:)
+         if (k == 1) then
+            zs(k,:) = 0.5_RKIND * dzs(k,:)
+         else
+            zs(k,:) = zs(k-1,:) + 0.5_RKIND * (dzs(k-1,:) + dzs(k,:))
+         end if
+      end do
+
+   end subroutine init_atm_case_scm
+
+
+   !-----------------------------------------------------------------------
+   !  routine read_scm_sounding
+   !
+   !> \brief Reads the sounding for the single-column case
+   !> \details
+   !>  Blank lines and lines beginning with '#' are ignored. The first remaining line holds the
+   !>  surface pressure in Pa, and each later line holds height (m), potential temperature (K),
+   !>  water vapor mixing ratio (kg/kg), and zonal and meridional wind (m/s). On return the first
+   !>  dimension of snd runs over those five quantities. Any problem with the file is fatal.
+   !
+   !-----------------------------------------------------------------------
+   subroutine read_scm_sounding(dminfo, filename, psfc, snd)
+
+      use mpas_io_units, only : mpas_new_unit, mpas_release_unit
+
+      implicit none
+
+      type (dm_info), intent(in) :: dminfo
+      character (len=*), intent(in) :: filename
+      real (kind=RKIND), intent(out) :: psfc
+      real (kind=RKIND), dimension(:,:), allocatable, intent(out) :: snd
+
+      character (len=StrKIND) :: line
+      integer :: iunit, ios, pass, n, nlev, badline
+      real (kind=RKIND), dimension(1) :: psfc1
+      real (kind=RKIND), dimension(:), allocatable :: buf
+
+      ! badline: 0 = good, -1 = could not open, otherwise the data line that could not be used
+      badline = 0
+      nlev = 0
+      psfc1(1) = 0.0_RKIND
+
+      if (dminfo % my_proc_id == IO_NODE) then
+         call mpas_new_unit(iunit)
+         open(unit=iunit, file=filename, form='formatted', status='old', action='read', iostat=ios)
+         if (ios /= 0) then
+            badline = -1
+         else
+            ! The first pass counts levels, and the second reads them
+            do pass = 1, 2
+               rewind(iunit)
+               n = -1
+               do
+                  read(unit=iunit, fmt='(a)', iostat=ios) line
+                  if (ios /= 0) exit
+                  line = adjustl(line)
+                  if (len_trim(line) == 0 .or. line(1:1) == '#') cycle
+                  n = n + 1
+                  if (pass == 1) cycle
+                  if (n == 0) then
+                     read(line, *, iostat=ios) psfc1(1)
+                  else
+                     read(line, *, iostat=ios) buf(5*n-4:5*n)
+                  end if
+                  if (ios /= 0) then
+                     badline = n + 1
+                     exit
+                  end if
+                  if (n > 1) then
+                     if (buf(5*n-4) <= buf(5*n-9)) then
+                        badline = n + 1
+                        exit
+                     end if
+                  end if
+               end do
+               if (pass == 1) then
+                  nlev = max(n, 0)
+                  allocate(buf(5*max(nlev,1)))
+               end if
+            end do
+            close(iunit)
+         end if
+         call mpas_release_unit(iunit)
+      end if
+
+      call mpas_dmpar_bcast_int(dminfo, badline)
+      call mpas_dmpar_bcast_int(dminfo, nlev)
+
+      if (badline < 0) then
+         call mpas_log_write('Could not open the sounding file '''//filename//'''.', messageType=MPAS_LOG_CRIT)
+      else if (badline > 0) then
+         call mpas_log_write('Data line $i of the sounding file '''//filename//''' is malformed, or its height '// &
+                             'is not above that of the line before it.', intArgs=(/badline/), messageType=MPAS_LOG_CRIT)
+      else if (nlev < 2) then
+         call mpas_log_write('The sounding file '''//filename//''' must have at least two levels.', &
+                             messageType=MPAS_LOG_CRIT)
+      end if
+
+      if (.not. allocated(buf)) allocate(buf(5*nlev))
+      call mpas_dmpar_bcast_reals(dminfo, 1, psfc1)
+      call mpas_dmpar_bcast_reals(dminfo, 5*nlev, buf)
+
+      psfc = psfc1(1)
+      if (psfc < 1.0e4_RKIND .or. psfc > 1.2e5_RKIND) then
+         call mpas_log_write('The surface pressure in the sounding, $r, is not plausible in Pa.', &
+                             realArgs=(/psfc/), messageType=MPAS_LOG_CRIT)
+      end if
+
+      allocate(snd(5,nlev))
+      snd = reshape(buf, (/5, nlev/))
+      deallocate(buf)
+
+   end subroutine read_scm_sounding
+
+
+   !-----------------------------------------------------------------------
+   !  routine scm_interp
+   !
+   !> \brief Linear interpolation in height, constant beyond the ends of the data
+   !
+   !-----------------------------------------------------------------------
+   pure function scm_interp(z, f, zout) result(fout)
+
+      implicit none
+
+      real (kind=RKIND), dimension(:), intent(in) :: z, f
+      real (kind=RKIND), intent(in) :: zout
+      real (kind=RKIND) :: fout
+
+      integer :: k, n
+
+      n = size(z)
+      if (zout <= z(1)) then
+         fout = f(1)
+      else if (zout >= z(n)) then
+         fout = f(n)
+      else
+         k = 1
+         do while (z(k+1) < zout)
+            k = k + 1
+         end do
+         fout = f(k) + (f(k+1) - f(k)) * (zout - z(k)) / (z(k+1) - z(k))
+      end if
+
+   end function scm_interp
 
 !-----------
 
